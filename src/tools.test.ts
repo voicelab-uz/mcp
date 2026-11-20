@@ -453,6 +453,14 @@ describe('text_to_speech audio player result', () => {
     assert.strictEqual(tool.inputSchema.properties.include_audio_base64.type, 'boolean');
     assert.ok(withSecuritySchemes([tool])[0]._meta, 'security schemes keep _meta');
   });
+
+  it('lets the audio view call the generation tools for its download-link fallback', () => {
+    for (const name of ['list_tts_generations', 'get_tts_generation']) {
+      const tool: any = withSecuritySchemes(listTools()).find((t) => t.name === name);
+      assert.deepStrictEqual(tool._meta.ui.visibility, ['model', 'app'], name);
+      assert.strictEqual(tool._meta['openai/widgetAccessible'], true, name);
+    }
+  });
 });
 
 describe('tool list and _meta', () => {

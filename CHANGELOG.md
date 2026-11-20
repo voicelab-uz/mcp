@@ -163,6 +163,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Audio player widget has a **Download** button that saves the generated audio (file extension follows the result's MIME type). Hosts whose sandbox blocks downloads get **Open download link**, which looks up the matching generation and opens its signed URL via `ui/open-link` / `window.openai.openExternal`. `list_tts_generations` and `get_tts_generation` are now callable from the widget for this.
+
 ### Planned
 
 - HTTP transport for remote MCP hosting (e.g., mcp.voicelab.uz)

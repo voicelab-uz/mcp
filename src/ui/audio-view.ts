@@ -12,6 +12,10 @@ import { BASE_CSS, BRIDGE_JS, jsonForScript } from './bridge.js';
  *     text_to_speech with the same idempotency key (the API replays the stored WAV).
  *  3. Playback uses the Web Audio API on decoded bytes, so it needs no media/connect CSP
  *     allowance and no network access from the view.
+ *  4. Download saves the same bytes through a blob: link. Hosts whose sandbox blocks
+ *     downloads get "Open download link": the view finds the matching generation via
+ *     list_tts_generations / get_tts_generation and opens its signed URL through the host
+ *     (ui/open-link or window.openai.openExternal).
  *
  * The view never logs, never uses innerHTML, and never talks to any origin directly.
  */
@@ -24,6 +28,8 @@ const AUDIO_VIEW_CSS = `
 .times { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
 #status { margin-top: 8px; word-break: break-word; }
 #status.error { color: var(--vl-danger); }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.actions button[hidden] { display: none; }
 `;
 
 const AUDIO_VIEW_JS = `
@@ -118,6 +124,8 @@ const AUDIO_VIEW_JS = `
   function render() {
     var ready = !state.failed && (!!state.bytes || canRefetch());
     el('play').disabled = !ready || state.busy;
+    el('download').disabled = !ready || state.busy;
+    el('link').disabled = state.busy || !canFindGeneration();
     el('play').textContent = state.playing ? GLYPH_PAUSE : GLYPH_PLAY;
     el('play').setAttribute('aria-label', state.playing ? 'Pause' : 'Play');
     el('seek').disabled = !ready || !state.duration;
@@ -193,6 +201,128 @@ const AUDIO_VIEW_JS = `
       var b64 = audioFrom(result);
       if (!b64 || !setBytes(b64)) throw new Error('VoiceLab did not return the audio.');
     });
+  }
+
+  // ---- download ----
+  var EXTENSIONS = { 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/wave': 'wav', 'audio/mpeg': 'mp3',
+    'audio/mp3': 'mp3', 'audio/ogg': 'ogg', 'audio/opus': 'opus', 'audio/flac': 'flac', 'audio/webm': 'webm',
+    'audio/mp4': 'm4a', 'audio/aac': 'aac' };
+
+  function mimeType() {
+    var m = state.info.mime_type;
+    return typeof m === 'string' && /^audio\\/[a-z0-9.+-]+$/i.test(m) ? m.toLowerCase() : 'audio/wav';
+  }
+
+  function fileName() {
+    var ext = EXTENSIONS[mimeType()] ||
+      (typeof state.info.format === 'string' && /^[a-z0-9]{2,5}$/i.test(state.info.format) ? state.info.format : 'wav');
+    var d = new Date();
+    var pad = function (n) { return (n < 10 ? '0' : '') + n; };
+    var stamp = d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '-' + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds());
+    return 'voicelab-speech-' + stamp + '.' + ext.toLowerCase();
+  }
+
+  function saveBytes() {
+    var blob = new Blob([state.bytes], { type: mimeType() });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = fileName();
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+  }
+
+  function download() {
+    if (state.busy) return;
+    if (!state.bytes) readOpenAiGlobals();
+    state.busy = true;
+    setStatus(state.bytes ? '' : 'Loading audio\\u2026');
+    render();
+    (state.bytes ? Promise.resolve() : refetch())
+      .then(function () {
+        saveBytes();
+        state.busy = false;
+        // Sandboxed hosts can block downloads silently, so always offer the link route.
+        setStatus('Download started. If nothing was saved, use \\u201COpen download link\\u201D.');
+        el('link').hidden = !canFindGeneration();
+        render();
+      })
+      .catch(function (err) {
+        state.busy = false;
+        setStatus((err && err.message) || 'The audio could not be downloaded.', 'error');
+        el('link').hidden = !canFindGeneration();
+        render();
+      });
+  }
+
+  function canFindGeneration() {
+    var a = state.args;
+    return !!(a && typeof a.text === 'string' && a.text && typeof a.voice_id === 'string');
+  }
+
+  function parseResult(result) {
+    if (!result || typeof result !== 'object') return null;
+    if (result.isError) throw new Error(errorText(result) || 'VoiceLab request failed.');
+    var sc = result.structuredContent;
+    if (sc && typeof sc === 'object') return sc;
+    try { return JSON.parse(result.content[0].text); } catch (e) { return null; }
+  }
+
+  // POST /v1/tts returns only bytes, so match the stored generation by voice, text and length.
+  function findGeneration(list) {
+    var a = state.args;
+    var want = state.info.duration_ms;
+    var items = list && Array.isArray(list.data) ? list.data : [];
+    for (var i = 0; i < items.length; i++) {
+      var g = items[i] || {};
+      if (!g.id || !g.voice || g.voice.id !== a.voice_id) continue;
+      if (typeof want === 'number' && typeof g.duration_ms === 'number' && Math.abs(g.duration_ms - want) > 250) continue;
+      var t = typeof g.text === 'string' ? g.text : '';
+      var preview = typeof g.text_preview === 'string' ? g.text_preview.replace(/\\u2026$|\\.\\.\\.$/, '') : '';
+      if (t === a.text || (!t && preview && a.text.indexOf(preview) === 0)) return g;
+    }
+    return null;
+  }
+
+  function openLink(url) {
+    var oa = window.openai;
+    if (!state.bridgeOk && oa && typeof oa.openExternal === 'function') {
+      return Promise.resolve(oa.openExternal({ href: url }));
+    }
+    return Bridge.request('ui/open-link', { url: url }, 15000);
+  }
+
+  function openDownloadLink() {
+    if (state.busy || !canFindGeneration()) return;
+    state.busy = true;
+    setStatus('Finding the download link\\u2026');
+    render();
+    callTool('list_tts_generations', { limit: 10 })
+      .then(function (result) {
+        var g = findGeneration(parseResult(result));
+        if (!g) throw new Error('This audio is not in your VoiceLab history yet. Try again in a moment.');
+        return callTool('get_tts_generation', { generation_id: g.id });
+      })
+      .then(function (result) {
+        var g = parseResult(result) || {};
+        var url = typeof g.audio_url === 'string' ? g.audio_url : '';
+        if (!/^https:\\/\\//.test(url)) throw new Error('VoiceLab did not return a download link for this audio.');
+        return openLink(url);
+      })
+      .then(function () {
+        state.busy = false;
+        setStatus('Opened the download link (valid for a few minutes).');
+        render();
+      })
+      .catch(function (err) {
+        state.busy = false;
+        setStatus((err && err.message) || 'Could not open the download link.', 'error');
+        render();
+      });
   }
 
   /** 16-bit PCM WAV -> AudioBuffer without relying on the host's media decoders. */
@@ -334,6 +464,8 @@ const AUDIO_VIEW_JS = `
   // ---- wiring ----
   el('play').addEventListener('click', play);
   el('seek').addEventListener('input', seek);
+  el('download').addEventListener('click', download);
+  el('link').addEventListener('click', openDownloadLink);
 
   Bridge.on('ui/notifications/tool-input', function (p) { setArgs(p.arguments); });
   Bridge.on('ui/notifications/tool-result', onToolResult);
@@ -388,6 +520,10 @@ export function renderAudioViewHtml(): string {
       <input type="range" id="seek" min="0" max="1000" step="1" value="0" aria-label="Seek" disabled>
       <div class="times muted"><span id="now">0:00</span><span id="total">--:--</span></div>
     </div>
+  </div>
+  <div class="actions">
+    <button type="button" id="download" aria-label="Download audio" disabled>Download</button>
+    <button type="button" id="link" hidden disabled>Open download link</button>
   </div>
   <div id="status" class="muted" role="status" aria-live="polite"></div>
 </main>

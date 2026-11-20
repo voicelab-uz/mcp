@@ -541,6 +541,8 @@ const tools: Tool[] = [
         cursor: { type: 'string', description: 'Pagination cursor from previous response' },
       },
     },
+    // Called by the audio player's "Open download link" fallback.
+    _meta: { ui: { visibility: ['model', 'app'] }, 'openai/widgetAccessible': true },
   },
   {
     name: 'get_tts_generation',
@@ -557,6 +559,8 @@ const tools: Tool[] = [
       },
       required: ['generation_id'],
     },
+    // Called by the audio player's "Open download link" fallback.
+    _meta: { ui: { visibility: ['model', 'app'] }, 'openai/widgetAccessible': true },
   },
   {
     name: 'delete_tts_generation',
@@ -1071,6 +1075,7 @@ export async function handleToolCall(
             }, null, 2)
           : `Audio generated (${wav ? `${(wav.durationMs / 1000).toFixed(1)} s, ` : ''}WAV, ${sampleRate} Hz). ` +
             'It is shown to the user in the VoiceLab audio player attached to this result, where they can play it. ' +
+            'The player also has a Download button that saves the file. ' +
             'Do not paste audio data or invent a download link. ' +
             `Idempotency key: ${idempotencyKey}.`;
       return {

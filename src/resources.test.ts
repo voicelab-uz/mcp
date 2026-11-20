@@ -102,6 +102,13 @@ describe('ui:// resources', () => {
       assert.match(html, /notifyIntrinsicHeight/);
       assert.match(html, /Bridge\.reportOpenAiHeight\(\);/);
       assert.match(html, /include_audio_base64 = true/);
+      // Download: blob save plus a signed-URL fallback for sandboxes that block downloads.
+      assert.match(html, /id="download"/);
+      assert.match(html, /a\.download = fileName\(\)/);
+      assert.match(html, /list_tts_generations/);
+      assert.match(html, /get_tts_generation/);
+      assert.match(html, /ui\/open-link/);
+      assert.match(html, /openExternal/);
       assert.match(html, /event\.source !== window\.parent/);
       assert.ok(!/innerHTML/.test(html), 'view must not use innerHTML');
       assert.ok(!/console\.(log|info|debug)/.test(html), 'view must not log');
