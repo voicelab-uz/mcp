@@ -14,12 +14,12 @@ echo "Target: $REPO_URL"
 echo ""
 
 # Check if we're in the right directory
-if [ ! -f "package.json" ] || [ ! -f "wrangler.toml" ]; then
+if [ ! -f "package.json" ]; then
     echo "❌ Error: Run this script from the voicelab-mcp root directory"
     exit 1
 fi
 
-echo "✓ Found package.json and wrangler.toml"
+echo "✓ Found package.json"
 
 # Check for secrets
 if [ -f ".env" ] || [ -f ".dev.vars" ]; then

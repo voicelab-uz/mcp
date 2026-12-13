@@ -80,7 +80,7 @@ Or if installed globally:
 
 ## Remote Usage (ChatGPT, Grok, Muse)
 
-Once deployed (VPS HTTP + nginx, or Cloudflare Workers), agents can connect to the hosted endpoint.
+Once deployed (Node HTTP mode behind nginx), agents can connect to the hosted endpoint.
 
 ### ChatGPT / OpenAI Plugins
 
@@ -135,7 +135,7 @@ voicelab-mcp
 npm run start:http
 ```
 
-HTTP mode binds to `127.0.0.1:3100` by default (`HOST` / `PORT`). Put nginx (or another TLS terminator) in front.
+HTTP mode binds to `127.0.0.1:3100` by default (`HOST` / `PORT`). Put nginx (or another TLS terminator) in front. HTTP mode refuses to start unless `OAUTH_ISSUER` or `MCP_AUTH_TOKEN` is set; local users without either run stdio mode.
 
 #### HTTP environment variables
 
@@ -149,10 +149,15 @@ HTTP mode binds to `127.0.0.1:3100` by default (`HOST` / `PORT`). Put nginx (or 
 | **Legacy Auth** | | |
 | `MCP_AUTH_TOKEN` | _(empty)_ | Static Bearer token for non-OpenAI clients (Cursor, Claude, Grok) |
 | **Server Config** | | |
-| `ALLOWED_ORIGINS` | _(empty)_ | Comma-separated browser origins for CORS; empty disables CORS reflection |
+| `ALLOWED_ORIGINS` | _(empty)_ | Comma-separated browser origins allowed on `/mcp` (and given CORS headers). The `OAUTH_AUDIENCE` origin is always allowed. A `/mcp` request with any other `Origin` gets 403; requests without `Origin` (server-side clients) and the public `/health` and `/.well-known/*` endpoints are unaffected. For local testing with the MCP Inspector, add its origin, e.g. `ALLOWED_ORIGINS=http://localhost:6274` (never in production) |
+| `ALLOWED_HOSTS` | audience host + `127.0.0.1`/`localhost`/`[::1]` with `PORT` | Comma-separated `Host` header values accepted on `/mcp` (DNS-rebinding protection) |
 | `MAX_BODY_BYTES` | `10485760` | Max request body size (10 MiB) |
-| `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` | `120` / `60000` | App-level rate limit per client IP |
+| `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` | `120` / `60000` | App-level rate limit per client IP (`X-Real-IP` from nginx, else the last `X-Forwarded-For` hop). If a CDN or load balancer is put in front of nginx, configure nginx's `real_ip` module (`set_real_ip_from` the CDN ranges + `real_ip_header`) so `$remote_addr`, and therefore `X-Real-IP`, is the end client; otherwise every user shares the CDN's IP bucket |
+| `RATE_LIMIT_SUB_MAX` | `RATE_LIMIT_MAX` | Rate limit per OAuth user (`sub`) in the same window |
 | `HOST` / `PORT` | `127.0.0.1` / `3100` | Listen address (keep loopback in production) |
+| `VOICELAB_REQUEST_TIMEOUT_MS` | `300000` | Timeout for each VoiceLab API request (stdio too). Client cancellation also aborts the request |
+| `MCP_MAX_TOOL_TEXT_CHARS` | `1000000` | Longer tool text is shortened. JSON stays valid: the largest arrays/strings keep their first items/characters and the object gains `truncated: true`, `truncated_fields` and a `truncation_hint` (e.g. use `limit`/`cursor`). Non-JSON text is cut with a trailing note |
+| `MCP_MAX_INLINE_BYTES` | `16777216` | Largest TTS audio or transcript export returned inline as base64; larger TTS audio points to `get_tts_generation` |
 | **MCP Apps / audio upload** | | |
 | `MCP_ENABLE_UPLOAD_SESSIONS` | _(off)_ | `1` enables upload sessions (requires backend `POST /v1/uploads`): `upload_audio`, `create_upload_session`, `get_upload`, the `ui://voicelab/upload` resource, and the `upload_id` source on `create_meeting` / `speech_to_text` |
 | `UPLOAD_PAGE_URL` | _(empty)_ | Optional HTTPS browser upload page (only with `MCP_ENABLE_UPLOAD_SESSIONS=1`). When set, `upload_audio` returns `${UPLOAD_PAGE_URL}#t=<token>&id=<upload_id>&p=<purpose>` as a no-widget fallback; otherwise it suggests `audio_url` |
@@ -261,7 +266,7 @@ Only with `MCP_ENABLE_UPLOAD_SESSIONS=1` (backend upload sessions required):
 - `create_upload_session` — App-only (`_meta.ui.visibility: ["app"]`): fresh single-use upload session for the widget
 - `get_upload` — Upload session status (`pending` / `ready` / `consumed` / `failed` / `expired`)
 
-The server always advertises `capabilities.resources`; with upload sessions enabled it serves `ui://voicelab/upload` as `text/html;profile=mcp-app` (MCP Apps spec 2026-01-26). Hosts without MCP Apps ignore the UI metadata. The legacy Cloudflare Worker (`src/worker.ts`) does not support MCP Apps.
+The server always advertises `capabilities.resources`; with upload sessions enabled it serves `ui://voicelab/upload` as `text/html;profile=mcp-app` (MCP Apps spec 2026-01-26). Hosts without MCP Apps ignore the UI metadata.
 
 ### Example Agent Prompts
 
@@ -341,118 +346,11 @@ src/
 
 ## Deployment
 
-### Cloudflare Workers
+### VPS (production)
 
-Deploy the MCP server to Cloudflare Workers for remote HTTP access at `https://mcp.voicelab.uz`.
-
-#### Prerequisites
-
-- Cloudflare account (account ID: `ac52eda10a0df089ff1d6052087b5367`)
-- wrangler CLI: `npm install -g wrangler`
-- VoiceLab API key
-
-#### Quick Deploy
-
-```bash
-# 1. Build the worker
-npm run build:worker
-
-# 2. Set your API key secret
-wrangler secret put VOICELAB_API_KEY
-# Paste your vlk_... key when prompted
-
-# 3. Deploy to Workers
-npm run deploy
-
-# Your MCP endpoint will be at:
-# https://voicelab-mcp.your-subdomain.workers.dev/mcp
-```
-
-#### Custom Domain Setup
-
-1. **Deploy to Workers** (initial deploy uses workers.dev subdomain)
-
-```bash
-npm run deploy
-```
-
-2. **Add Custom Domain** in Cloudflare Dashboard:
-   - Navigate to Workers & Pages
-   - Select `voicelab-mcp`
-   - Go to Settings → Triggers
-   - Add Custom Domain: `mcp.voicelab.uz`
-
-3. **Configure DNS** for voicelab.uz zone:
-   - Add `CNAME` record: `mcp` → `voicelab-mcp.your-subdomain.workers.dev`
-   - Or use Cloudflare's automatic setup
-
-4. **Update wrangler.toml** (optional, after custom domain is configured):
-
-```toml
-routes = [{ pattern = "mcp.voicelab.uz/*", custom_domain = true }]
-```
-
-#### Environment Variables
-
-Set secrets via wrangler:
-
-```bash
-# Required
-wrangler secret put VOICELAB_API_KEY
-
-# Optional
-wrangler secret put VOICELAB_BASE_URL
-```
-
-Or configure in Cloudflare Dashboard under Settings → Variables.
-
-#### Staging Environment
-
-```bash
-# Deploy to staging
-npm run deploy:staging
-
-# Set staging secrets
-wrangler secret put VOICELAB_API_KEY --env staging
-```
-
-#### Health Check
-
-```bash
-# Test deployment
-curl https://mcp.voicelab.uz/
-# Should return: {"name":"VoiceLab MCP Server","version":"1.0.0",...}
-
-# Test MCP endpoint (requires MCP client)
-curl -X POST https://mcp.voicelab.uz/mcp \
-  -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","method":"tools/list","id":1}'
-```
-
-#### Local Development
-
-Test the worker locally before deploying:
-
-```bash
-# Start local worker with hot reload
-npm run dev
-
-# Server runs at http://localhost:8787
-# Set VOICELAB_API_KEY in .dev.vars file
-```
-
-Create `.dev.vars` for local development:
-
-```
-VOICELAB_API_KEY=vlk_your_test_key
-VOICELAB_BASE_URL=https://api.voicelab.uz
-```
-
-#### Monitoring
-
-- View logs: `wrangler tail`
-- Dashboard: https://dash.cloudflare.com → Workers & Pages → voicelab-mcp
-- Metrics: requests/sec, errors, CPU time
+`mcp.voicelab.uz` runs `node dist/index.js --http` behind nginx (see [`packaging/nginx`](./packaging/nginx) and
+[`docs/OAUTH_INTEGRATION.md`](./docs/OAUTH_INTEGRATION.md)). HTTP mode requires `OAUTH_ISSUER` or `MCP_AUTH_TOKEN`.
+The former Cloudflare Worker entry point was removed.
 
 ### Docker (Optional)
 
@@ -484,13 +382,13 @@ The server supports both **stdio** (local Cursor) and **HTTP** (remote agents) t
 npm start
 ```
 
-**HTTP (Cloudflare Workers)**: For remote access
+**HTTP**: For remote access (behind nginx)
 ```bash
-npm run deploy
+npm run start:http
 # Endpoint: https://mcp.voicelab.uz/mcp
 ```
 
-Use the Workers deployment for ChatGPT, Grok, Muse, and other agents that require remote MCP endpoints.
+Use the HTTP deployment for ChatGPT, Grok, Muse, and other agents that require remote MCP endpoints.
 
 ## Security
 

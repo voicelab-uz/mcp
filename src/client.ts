@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 /**
  * VoiceLab API error envelope
  */
@@ -34,6 +36,23 @@ export class VoiceLabError extends Error {
 export interface VoiceLabClientConfig {
   apiKey: string;
   baseUrl?: string;
+  /** Per-request upstream timeout (default VOICELAB_REQUEST_TIMEOUT_MS or 300 s). */
+  timeoutMs?: number;
+}
+
+/** Abort signal of the MCP request being served (client cancel or disconnect). */
+const callSignal = new AsyncLocalStorage<AbortSignal | undefined>();
+
+/** Run fn so every upstream fetch inside it is aborted when signal aborts. */
+export function runWithAbortSignal<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+  return callSignal.run(signal, fn);
+}
+
+export const DEFAULT_UPSTREAM_TIMEOUT_MS = 300_000;
+
+function defaultTimeoutMs(): number {
+  const fromEnv = Number(process.env.VOICELAB_REQUEST_TIMEOUT_MS);
+  return Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : DEFAULT_UPSTREAM_TIMEOUT_MS;
 }
 
 /** Default allowlist — prevents SSRF via VOICELAB_BASE_URL or absolute paths. */
@@ -104,10 +123,19 @@ export function buildSafeUrl(baseUrl: string, path: string): URL {
 export class VoiceLabClient {
   private apiKey: string;
   private baseUrl: string;
+  private timeoutMs: number;
 
   constructor(config: VoiceLabClientConfig) {
     this.apiKey = config.apiKey;
     this.baseUrl = resolveSafeBaseUrl(config.baseUrl || 'https://api.voicelab.uz');
+    this.timeoutMs = config.timeoutMs ?? defaultTimeoutMs();
+  }
+
+  /** Timeout plus the current MCP request's cancellation, for each upstream fetch. */
+  private signal(): AbortSignal {
+    const timeout = AbortSignal.timeout(this.timeoutMs);
+    const call = callSignal.getStore();
+    return call ? AbortSignal.any([timeout, call]) : timeout;
   }
 
   /** Exposed for tests — never log this in production paths. */
@@ -144,6 +172,7 @@ export class VoiceLabClient {
       method,
       headers,
       body: options.body ? JSON.stringify(options.body) : undefined,
+      signal: this.signal(),
     });
 
     if (!response.ok) {
@@ -196,6 +225,7 @@ export class VoiceLabClient {
       method,
       headers,
       body: options.body ? JSON.stringify(options.body) : undefined,
+      signal: this.signal(),
     });
 
     if (!response.ok) {
@@ -244,6 +274,7 @@ export class VoiceLabClient {
       method: 'POST',
       headers,
       body: formData,
+      signal: this.signal(),
     });
 
     if (!response.ok) {
@@ -302,6 +333,7 @@ export class VoiceLabClient {
       method: 'POST',
       headers,
       body: formData,
+      signal: this.signal(),
     });
 
     if (!response.ok) {

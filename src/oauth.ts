@@ -34,6 +34,9 @@ export interface VerifiedOAuthUser {
   voicelab_api_key: string;
 }
 
+/** Scope every MCP tool call requires. */
+export const REQUIRED_SCOPE = 'mcp:tools';
+
 let jwksCache: ReturnType<typeof createRemoteJWKSet> | null = null;
 
 function getJWKS(issuer: string): ReturnType<typeof createRemoteJWKSet> {
@@ -74,9 +77,18 @@ export function getWWWAuthenticateHeader(config: OAuthConfig): string {
     return 'Bearer';
   }
 
-  // Point to this resource server's metadata endpoint
+  // Point to this resource server's metadata endpoint and name the scope tools need,
+  // so clients request it instead of re-authorizing with the same scopes.
   const metadataUrl = new URL('/.well-known/oauth-protected-resource', config.audience);
-  return `Bearer realm="VoiceLab MCP", resource_metadata="${metadataUrl.toString()}"`;
+  return `Bearer realm="VoiceLab MCP", resource_metadata="${metadataUrl.toString()}", scope="${REQUIRED_SCOPE}"`;
+}
+
+/** WWW-Authenticate for HTTP 403 when a valid token lacks the required scope (RFC 6750 §3.1). */
+export function getInsufficientScopeHeader(config: OAuthConfig): string {
+  const metadata = config.audience
+    ? `, resource_metadata="${new URL('/.well-known/oauth-protected-resource', config.audience).toString()}"`
+    : '';
+  return `Bearer error="insufficient_scope", scope="${REQUIRED_SCOPE}"${metadata}, error_description="The mcp:tools scope is required"`;
 }
 
 /**
@@ -177,9 +189,9 @@ export async function verifyRequest(
   req: IncomingMessage,
   config: OAuthConfig
 ): Promise<VerifiedOAuthUser | 'legacy' | null> {
-  // If no auth configured, allow everything
+  // Fail closed: HTTP mode refuses to start without auth, so this is defense in depth.
   if (!config.issuer && !config.legacyToken) {
-    return 'legacy';
+    return null;
   }
 
   const authHeader = req.headers.authorization;
