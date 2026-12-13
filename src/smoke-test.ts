@@ -174,15 +174,15 @@ try {
   }
   console.log(`✓ ${listedWithUploads.length} tools listed with MCP_ENABLE_UPLOAD_SESSIONS=1`);
 
-  const { listResourcesResult, readResourceResult, UPLOAD_RESOURCE_URI, MCP_APP_MIME_TYPE } = await import('./resources.js');
-  if (listResourcesResult(defaultConfig).resources.length !== 0) {
-    console.error('❌ No ui:// resources may be listed by default');
+  const { listResourcesResult, readResourceResult, AUDIO_RESOURCE_URI, UPLOAD_RESOURCE_URI, MCP_APP_MIME_TYPE } = await import('./resources.js');
+  if (listResourcesResult(defaultConfig).resources.map((r) => r.uri).join(',') !== AUDIO_RESOURCE_URI) {
+    console.error('❌ Only the ui://voicelab/audio resource may be listed by default');
     process.exit(1);
   }
   const resourceUris = listResourcesResult(uploadsConfig).resources.map((r) => r.uri);
   const uploadView = readResourceResult(uploadsConfig, UPLOAD_RESOURCE_URI).contents[0];
   if (
-    resourceUris.join(',') !== UPLOAD_RESOURCE_URI ||
+    resourceUris.join(',') !== `${AUDIO_RESOURCE_URI},${UPLOAD_RESOURCE_URI}` ||
     uploadView.mimeType !== MCP_APP_MIME_TYPE ||
     !uploadView.text.includes('ui/initialize')
   ) {
