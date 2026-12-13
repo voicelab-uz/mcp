@@ -12,6 +12,9 @@ import {
   type VerifiedOAuthUser,
   getOAuthResourceMetadata, 
   getWWWAuthenticateHeader, 
+  getInsufficientScopeHeader,
+  hasRequiredScope,
+  REQUIRED_SCOPE,
   verifyRequest,
 } from './oauth.js';
 import { VERSION } from './version.js';
@@ -43,7 +46,13 @@ const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES || 10 * 1024 * 1024);
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 120_000);
 const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS || 60_000);
 const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX || 120);
+const RATE_LIMIT_SUB_MAX = Number(process.env.RATE_LIMIT_SUB_MAX || RATE_LIMIT_MAX);
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+/** Host header values accepted on /mcp (DNS rebinding protection). Defaults are set in startHttp. */
+const ALLOWED_HOSTS = (process.env.ALLOWED_HOSTS || '')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
@@ -92,12 +101,10 @@ function applySecurityHeaders(res: ServerResponse): void {
 function applyCors(req: IncomingMessage, res: ServerResponse): boolean {
   const origin = req.headers.origin;
   if (!origin) {
+    // Server-side clients (Claude, ChatGPT, Cursor, Claude Code) send no Origin.
     return true;
   }
-  if (ALLOWED_ORIGINS.length === 0) {
-    // No CORS allowlist configured: do not reflect arbitrary origins.
-    return true;
-  }
+  // MCP spec: validate Origin and answer 403 to anything not allowlisted (DNS rebinding).
   if (ALLOWED_ORIGINS.includes(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
@@ -110,6 +117,7 @@ function applyCors(req: IncomingMessage, res: ServerResponse): boolean {
     res.setHeader('Access-Control-Max-Age', '86400');
     return true;
   }
+  console.error(`Rejected Origin: ${origin.slice(0, 100).replace(/[^\x20-\x7e]/g, '?')}`);
   return false;
 }
 
@@ -154,10 +162,20 @@ function isAuthorized(req: IncomingMessage): boolean {
   return safeEqualString(match[1], MCP_AUTH_TOKEN);
 }
 
+/**
+ * Client IP for rate limiting. nginx sets X-Real-IP to $remote_addr; the first
+ * X-Forwarded-For value is client-controlled, so only the last hop (the one nginx
+ * appended) is used as a fallback.
+ */
 function clientIp(req: IncomingMessage): string {
+  const real = req.headers['x-real-ip'];
+  if (typeof real === 'string' && real.trim()) {
+    return real.trim();
+  }
   const xf = req.headers['x-forwarded-for'];
   if (typeof xf === 'string' && xf.length > 0) {
-    return xf.split(',')[0].trim();
+    const last = xf.split(',').pop()?.trim();
+    if (last) return last;
   }
   return req.socket.remoteAddress || 'unknown';
 }
@@ -165,12 +183,12 @@ function clientIp(req: IncomingMessage): string {
 type RateBucket = { count: number; resetAt: number };
 const rateBuckets = new Map<string, RateBucket>();
 
-function checkRateLimit(ip: string): boolean {
+function checkRateLimit(key: string, max: number = RATE_LIMIT_MAX): boolean {
   const now = Date.now();
-  let bucket = rateBuckets.get(ip);
+  let bucket = rateBuckets.get(key);
   if (!bucket || now >= bucket.resetAt) {
     bucket = { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
-    rateBuckets.set(ip, bucket);
+    rateBuckets.set(key, bucket);
   }
   bucket.count += 1;
   // Opportunistic cleanup
@@ -179,7 +197,7 @@ function checkRateLimit(ip: string): boolean {
       if (now >= value.resetAt) rateBuckets.delete(key);
     }
   }
-  return bucket.count <= RATE_LIMIT_MAX;
+  return bucket.count <= max;
 }
 
 function contentLengthTooLarge(req: IncomingMessage): boolean {
@@ -309,6 +327,10 @@ async function handleMcpRequest(
   const server = createMcpServer(apiKey, verifiedUser);
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
+    // SDK DNS-rebinding protection: Host must be ours; Origin (when sent) allowlisted.
+    enableDnsRebindingProtection: true,
+    allowedHosts: ALLOWED_HOSTS,
+    allowedOrigins: ALLOWED_ORIGINS,
   });
   await server.connect(transport);
   logMcpMethods(transport);
@@ -327,6 +349,21 @@ async function startHttp(): Promise<void> {
   const port = Number(process.env.PORT || 3100);
   const authConfig = getOAuthConfig();
 
+  // An unauthenticated HTTP server would let any caller (or a DNS-rebinding web page)
+  // spend VOICELAB_API_KEY. Local users run stdio mode instead.
+  if (!OAUTH_ISSUER && !MCP_AUTH_TOKEN) {
+    console.error('Error: HTTP mode requires OAUTH_ISSUER or MCP_AUTH_TOKEN (use stdio mode for local use)');
+    process.exit(1);
+  }
+  if (ALLOWED_HOSTS.length === 0) {
+    try {
+      ALLOWED_HOSTS.push(new URL(OAUTH_AUDIENCE).host);
+    } catch {
+      // invalid audience: only local hosts below
+    }
+    ALLOWED_HOSTS.push(`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`);
+  }
+
   console.error('=== VoiceLab MCP Server Starting ===');
   
   if (OAUTH_ISSUER) {
@@ -344,10 +381,6 @@ async function startHttp(): Promise<void> {
     console.error('Fallback API key: available for non-OAuth users');
   }
   
-  if (!OAUTH_ISSUER && !MCP_AUTH_TOKEN) {
-    console.error('Auth: disabled (set OAUTH_ISSUER or MCP_AUTH_TOKEN to enable)');
-  }
-  
   if (APPS_CONFIG.spike) {
     console.error(`MCP Apps spike: ENABLED (echo origin ${APPS_CONFIG.spike.echoOrigin}) — staging only`);
   }
@@ -357,14 +390,15 @@ async function startHttp(): Promise<void> {
   if (ALLOWED_ORIGINS.length > 0) {
     console.error(`CORS allowlist: ${ALLOWED_ORIGINS.length} origin(s)`);
   } else {
-    console.error('CORS: no ALLOWED_ORIGINS (wildcard disabled; browser cross-origin blocked)');
+    console.error('CORS: no ALLOWED_ORIGINS (requests with any Origin header get 403)');
   }
+  console.error(`Allowed Host headers on /mcp: ${ALLOWED_HOSTS.join(', ')}`);
 
   const httpServer = createServer(async (req, res) => {
     try {
       applySecurityHeaders(res);
 
-      if (!checkRateLimit(clientIp(req))) {
+      if (!checkRateLimit(`ip:${clientIp(req)}`)) {
         res.setHeader('Retry-After', '60');
         sendApiError(res, 429, 'rate_limited', 'Too many requests');
         return;
@@ -438,6 +472,18 @@ async function startHttp(): Promise<void> {
         if (!verified) {
           res.setHeader('WWW-Authenticate', getWWWAuthenticateHeader(authConfig));
           sendApiError(res, 401, 'unauthorized', 'Unauthorized');
+          return;
+        }
+
+        if (verified !== 'legacy' && !hasRequiredScope(verified, REQUIRED_SCOPE)) {
+          res.setHeader('WWW-Authenticate', getInsufficientScopeHeader(authConfig));
+          sendApiError(res, 403, 'insufficient_scope', `The ${REQUIRED_SCOPE} scope is required`);
+          return;
+        }
+
+        if (verified !== 'legacy' && verified.sub && !checkRateLimit(`sub:${verified.sub}`, RATE_LIMIT_SUB_MAX)) {
+          res.setHeader('Retry-After', '60');
+          sendApiError(res, 429, 'rate_limited', 'Too many requests');
           return;
         }
 

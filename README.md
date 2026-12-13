@@ -135,7 +135,7 @@ voicelab-mcp
 npm run start:http
 ```
 
-HTTP mode binds to `127.0.0.1:3100` by default (`HOST` / `PORT`). Put nginx (or another TLS terminator) in front.
+HTTP mode binds to `127.0.0.1:3100` by default (`HOST` / `PORT`). Put nginx (or another TLS terminator) in front. HTTP mode refuses to start unless `OAUTH_ISSUER` or `MCP_AUTH_TOKEN` is set; local users without either run stdio mode.
 
 #### HTTP environment variables
 
@@ -149,9 +149,11 @@ HTTP mode binds to `127.0.0.1:3100` by default (`HOST` / `PORT`). Put nginx (or 
 | **Legacy Auth** | | |
 | `MCP_AUTH_TOKEN` | _(empty)_ | Static Bearer token for non-OpenAI clients (Cursor, Claude, Grok) |
 | **Server Config** | | |
-| `ALLOWED_ORIGINS` | _(empty)_ | Comma-separated browser origins for CORS; empty disables CORS reflection |
+| `ALLOWED_ORIGINS` | _(empty)_ | Comma-separated browser origins. A request with any other `Origin` header gets 403; requests without `Origin` (server-side clients) are unaffected |
+| `ALLOWED_HOSTS` | audience host + `127.0.0.1`/`localhost`/`[::1]` with `PORT` | Comma-separated `Host` header values accepted on `/mcp` (DNS-rebinding protection) |
 | `MAX_BODY_BYTES` | `10485760` | Max request body size (10 MiB) |
-| `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` | `120` / `60000` | App-level rate limit per client IP |
+| `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` | `120` / `60000` | App-level rate limit per client IP (`X-Real-IP` from nginx, else the last `X-Forwarded-For` hop) |
+| `RATE_LIMIT_SUB_MAX` | `RATE_LIMIT_MAX` | Rate limit per OAuth user (`sub`) in the same window |
 | `HOST` / `PORT` | `127.0.0.1` / `3100` | Listen address (keep loopback in production) |
 | **MCP Apps / audio upload** | | |
 | `MCP_ENABLE_UPLOAD_SESSIONS` | _(off)_ | `1` enables upload sessions (requires backend `POST /v1/uploads`): `upload_audio`, `create_upload_session`, `get_upload`, the `ui://voicelab/upload` resource, and the `upload_id` source on `create_meeting` / `speech_to_text` |
