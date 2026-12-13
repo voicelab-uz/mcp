@@ -28,7 +28,7 @@ export interface Modules {
   isolator: VoiceIsolatorModule;
   realtime: RealtimeModule;
   meetings: MeetingsModule;
-  /** Optional so legacy callers (src/worker.ts) keep compiling; upload tools error without it. */
+  /** Optional; upload tools error without it. */
   uploads?: UploadsModule;
 }
 

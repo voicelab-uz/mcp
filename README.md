@@ -80,7 +80,7 @@ Or if installed globally:
 
 ## Remote Usage (ChatGPT, Grok, Muse)
 
-Once deployed (VPS HTTP + nginx, or Cloudflare Workers), agents can connect to the hosted endpoint.
+Once deployed (Node HTTP mode behind nginx), agents can connect to the hosted endpoint.
 
 ### ChatGPT / OpenAI Plugins
 
@@ -261,7 +261,7 @@ Only with `MCP_ENABLE_UPLOAD_SESSIONS=1` (backend upload sessions required):
 - `create_upload_session` — App-only (`_meta.ui.visibility: ["app"]`): fresh single-use upload session for the widget
 - `get_upload` — Upload session status (`pending` / `ready` / `consumed` / `failed` / `expired`)
 
-The server always advertises `capabilities.resources`; with upload sessions enabled it serves `ui://voicelab/upload` as `text/html;profile=mcp-app` (MCP Apps spec 2026-01-26). Hosts without MCP Apps ignore the UI metadata. The legacy Cloudflare Worker (`src/worker.ts`) does not support MCP Apps.
+The server always advertises `capabilities.resources`; with upload sessions enabled it serves `ui://voicelab/upload` as `text/html;profile=mcp-app` (MCP Apps spec 2026-01-26). Hosts without MCP Apps ignore the UI metadata.
 
 ### Example Agent Prompts
 
@@ -341,118 +341,11 @@ src/
 
 ## Deployment
 
-### Cloudflare Workers
+### VPS (production)
 
-Deploy the MCP server to Cloudflare Workers for remote HTTP access at `https://mcp.voicelab.uz`.
-
-#### Prerequisites
-
-- Cloudflare account (account ID: `ac52eda10a0df089ff1d6052087b5367`)
-- wrangler CLI: `npm install -g wrangler`
-- VoiceLab API key
-
-#### Quick Deploy
-
-```bash
-# 1. Build the worker
-npm run build:worker
-
-# 2. Set your API key secret
-wrangler secret put VOICELAB_API_KEY
-# Paste your vlk_... key when prompted
-
-# 3. Deploy to Workers
-npm run deploy
-
-# Your MCP endpoint will be at:
-# https://voicelab-mcp.your-subdomain.workers.dev/mcp
-```
-
-#### Custom Domain Setup
-
-1. **Deploy to Workers** (initial deploy uses workers.dev subdomain)
-
-```bash
-npm run deploy
-```
-
-2. **Add Custom Domain** in Cloudflare Dashboard:
-   - Navigate to Workers & Pages
-   - Select `voicelab-mcp`
-   - Go to Settings → Triggers
-   - Add Custom Domain: `mcp.voicelab.uz`
-
-3. **Configure DNS** for voicelab.uz zone:
-   - Add `CNAME` record: `mcp` → `voicelab-mcp.your-subdomain.workers.dev`
-   - Or use Cloudflare's automatic setup
-
-4. **Update wrangler.toml** (optional, after custom domain is configured):
-
-```toml
-routes = [{ pattern = "mcp.voicelab.uz/*", custom_domain = true }]
-```
-
-#### Environment Variables
-
-Set secrets via wrangler:
-
-```bash
-# Required
-wrangler secret put VOICELAB_API_KEY
-
-# Optional
-wrangler secret put VOICELAB_BASE_URL
-```
-
-Or configure in Cloudflare Dashboard under Settings → Variables.
-
-#### Staging Environment
-
-```bash
-# Deploy to staging
-npm run deploy:staging
-
-# Set staging secrets
-wrangler secret put VOICELAB_API_KEY --env staging
-```
-
-#### Health Check
-
-```bash
-# Test deployment
-curl https://mcp.voicelab.uz/
-# Should return: {"name":"VoiceLab MCP Server","version":"1.0.0",...}
-
-# Test MCP endpoint (requires MCP client)
-curl -X POST https://mcp.voicelab.uz/mcp \
-  -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","method":"tools/list","id":1}'
-```
-
-#### Local Development
-
-Test the worker locally before deploying:
-
-```bash
-# Start local worker with hot reload
-npm run dev
-
-# Server runs at http://localhost:8787
-# Set VOICELAB_API_KEY in .dev.vars file
-```
-
-Create `.dev.vars` for local development:
-
-```
-VOICELAB_API_KEY=vlk_your_test_key
-VOICELAB_BASE_URL=https://api.voicelab.uz
-```
-
-#### Monitoring
-
-- View logs: `wrangler tail`
-- Dashboard: https://dash.cloudflare.com → Workers & Pages → voicelab-mcp
-- Metrics: requests/sec, errors, CPU time
+`mcp.voicelab.uz` runs `node dist/index.js --http` behind nginx (see [`packaging/nginx`](./packaging/nginx) and
+[`docs/OAUTH_INTEGRATION.md`](./docs/OAUTH_INTEGRATION.md)). HTTP mode requires `OAUTH_ISSUER` or `MCP_AUTH_TOKEN`.
+The former Cloudflare Worker entry point was removed.
 
 ### Docker (Optional)
 
@@ -484,13 +377,13 @@ The server supports both **stdio** (local Cursor) and **HTTP** (remote agents) t
 npm start
 ```
 
-**HTTP (Cloudflare Workers)**: For remote access
+**HTTP**: For remote access (behind nginx)
 ```bash
-npm run deploy
+npm run start:http
 # Endpoint: https://mcp.voicelab.uz/mcp
 ```
 
-Use the Workers deployment for ChatGPT, Grok, Muse, and other agents that require remote MCP endpoints.
+Use the HTTP deployment for ChatGPT, Grok, Muse, and other agents that require remote MCP endpoints.
 
 ## Security
 

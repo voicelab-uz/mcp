@@ -17,13 +17,9 @@
   "homepage": "https://github.com/voicelab-uz/mcp#readme",
   "scripts": {
     "build": "tsc",
-    "build:worker": "tsc -p tsconfig.worker.json",
     "start": "node dist/index.js",
     "start:stdio": "node dist/index.js",
     "start:http": "node dist/index.js --http",
-    "dev": "wrangler dev",
-    "deploy": "npm run build:worker && wrangler deploy",
-    "deploy:staging": "npm run build:worker && wrangler deploy --env staging",
     "test": "npm run build && node dist/smoke-test.js && npm run test:unit",
     "test:unit": "npx --yes tsx --test src/client.test.ts src/meetings.test.ts src/tools.test.ts src/resources.test.ts src/uploads.test.ts src/analytics.test.ts",
     "test:e2e": "npm run build && node dist/e2e-test.js",
@@ -53,13 +49,10 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.31.0",
     "@posthog/mcp": "0.25.0",
-    "hono": "^4.13.11",
     "posthog-node": "5.61.1"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20241218.0",
     "@types/node": "^22.10.2",
-    "typescript": "^5.7.2",
-    "wrangler": "^3.95.0"
+    "typescript": "^5.7.2"
   }
 }
