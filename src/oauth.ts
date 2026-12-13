@@ -19,6 +19,11 @@ export interface OAuthConfig {
   audience?: string;
   /** Legacy static Bearer token for non-OAuth clients */
   legacyToken?: string;
+  /**
+   * When token exchange is configured the voicelab_api_key claim is optional: the
+   * downstream credential comes from the exchange instead.
+   */
+  apiKeyClaimOptional?: boolean;
 }
 
 export interface VerifiedOAuthUser {
@@ -30,8 +35,10 @@ export interface VerifiedOAuthUser {
   name?: string;
   /** OAuth scopes granted */
   scopes: string[];
-  /** PER-USER VoiceLab API key from JWT (critical for billing) */
-  voicelab_api_key: string;
+  /** Legacy per-user VoiceLab API key claim; absent once token exchange replaces it. */
+  voicelab_api_key?: string;
+  /** Grant id claim, when the issuer sets one (token exchange cache key). */
+  grant?: string;
 }
 
 /** Scope every MCP tool call requires. */
@@ -83,6 +90,13 @@ export function getWWWAuthenticateHeader(config: OAuthConfig): string {
   return `Bearer realm="VoiceLab MCP", resource_metadata="${metadataUrl.toString()}", scope="${REQUIRED_SCOPE}"`;
 }
 
+/** WWW-Authenticate for HTTP 401 when the token's grant was revoked or disconnected. */
+export function getInvalidTokenHeader(config: OAuthConfig): string {
+  const base = getWWWAuthenticateHeader(config);
+  const error = 'error="invalid_token", error_description="The VoiceLab connection was revoked"';
+  return base === 'Bearer' ? `Bearer ${error}` : `${base}, ${error}`;
+}
+
 /** WWW-Authenticate for HTTP 403 when a valid token lacks the required scope (RFC 6750 §3.1). */
 export function getInsufficientScopeHeader(config: OAuthConfig): string {
   const metadata = config.audience
@@ -119,7 +133,7 @@ async function verifyVoiceLabToken(
 
     // Extract user's VoiceLab API key from JWT (critical for per-user billing)
     const voicelab_api_key = payload.voicelab_api_key as string | undefined;
-    if (!voicelab_api_key) {
+    if (!voicelab_api_key && !config.apiKeyClaimOptional) {
       console.error('JWT missing voicelab_api_key claim (per-user billing requires this)');
       return null;
     }
@@ -132,6 +146,7 @@ async function verifyVoiceLabToken(
       name: payload.name as string | undefined,
       scopes,
       voicelab_api_key,
+      grant: typeof payload.grant_id === 'string' ? payload.grant_id : undefined,
     };
   } catch (error) {
     console.error('JWT verification failed:', error instanceof Error ? error.message : 'unknown');
@@ -179,6 +194,15 @@ function verifyLegacyToken(token: string, config: OAuthConfig): boolean {
   return mismatch === 0;
 }
 
+/** The Bearer token from the Authorization header, if any. */
+export function bearerToken(req: IncomingMessage): string | undefined {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || typeof authHeader !== 'string') {
+    return undefined;
+  }
+  return /^Bearer\s+(.+)$/i.exec(authHeader.trim())?.[1];
+}
+
 /**
  * Verify incoming MCP request authorization
  * 
@@ -194,17 +218,10 @@ export async function verifyRequest(
     return null;
   }
 
-  const authHeader = req.headers.authorization;
-  if (!authHeader || typeof authHeader !== 'string') {
+  const token = bearerToken(req);
+  if (!token) {
     return null;
   }
-
-  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
-  if (!match) {
-    return null;
-  }
-
-  const token = match[1];
 
   // Try OAuth JWT first (OpenAI clients)
   if (config.issuer && config.audience) {
