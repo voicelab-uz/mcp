@@ -334,14 +334,13 @@ async function handleMcpRequest(
   });
   await server.connect(transport);
   logMcpMethods(transport);
-  try {
-    await transport.handleRequest(req, res);
-  } finally {
-    res.on('close', () => {
-      void transport.close();
-      void server.close();
-    });
-  }
+  // Registered before handling so a client disconnect mid-call closes the server,
+  // which aborts the in-flight tool's signal and its upstream fetch.
+  res.on('close', () => {
+    void transport.close();
+    void server.close();
+  });
+  await transport.handleRequest(req, res);
 }
 
 async function startHttp(): Promise<void> {

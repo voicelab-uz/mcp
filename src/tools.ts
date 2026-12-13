@@ -1,9 +1,13 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
   CallToolRequestSchema,
+  ErrorCode,
   ListToolsRequestSchema,
+  McpError,
   Tool,
 } from '@modelcontextprotocol/sdk/types.js';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
+import type { JsonSchemaType, JsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/types.js';
 import { LLMModule } from './llm.js';
 import { TTSModule } from './tts.js';
 import { STTModule } from './stt.js';
@@ -17,8 +21,8 @@ import { type AppsConfig, DEFAULT_API_ORIGIN, DEFAULT_WIDGET_DOMAIN } from './ap
 import { uploadTools, fileParamTools, spikeTools } from './ingestion-tools.js';
 import { generateUUID, base64Encode, base64Decode, uuidV5, wavInfo } from './utils.js';
 import { AUDIO_RESOURCE_URI } from './resources.js';
-import { type VerifiedOAuthUser, hasRequiredScope } from './oauth.js';
-import { VoiceLabError } from './client.js';
+import { type VerifiedOAuthUser, hasRequiredScope, REQUIRED_SCOPE } from './oauth.js';
+import { VoiceLabError, runWithAbortSignal } from './client.js';
 
 export interface Modules {
   llm: LLMModule;
@@ -94,7 +98,13 @@ export function serializeToolError(error: unknown) {
     };
   }
 
-  const serialized = error as { message?: string; code?: string; statusCode?: number };
+  const name = (error as { name?: string } | undefined)?.name;
+  const serialized: { message?: string; code?: string; statusCode?: number } =
+    name === 'TimeoutError'
+      ? { message: 'The VoiceLab API did not respond in time. Try again later.', code: 'upstream_timeout', statusCode: 504 }
+      : name === 'AbortError'
+        ? { message: 'The request was cancelled.', code: 'request_cancelled', statusCode: 499 }
+        : (error as { message?: string; code?: string; statusCode?: number });
   return {
     content: [
       {
@@ -878,26 +888,104 @@ const tools: Tool[] = [
   ...meetingTools,
 ];
 
+function positiveEnv(name: string, fallback: number): number {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+/** Longest text block returned to the model; longer text is cut with a hint. */
+export function maxToolTextChars(): number {
+  return positiveEnv('MCP_MAX_TOOL_TEXT_CHARS', 200_000);
+}
+
+/** Largest audio or export file returned inline as base64. */
+export function maxInlineBytes(): number {
+  return positiveEnv('MCP_MAX_INLINE_BYTES', 16 * 1024 * 1024);
+}
+
+/** Tools that return base64 files and enforce maxInlineBytes themselves. */
+const INLINE_FILE_TOOLS = new Set(['text_to_speech', 'export_transcription']);
+
+const TRANSCRIPT_TOOLS = new Set([
+  'get_transcription',
+  'speech_to_text',
+  'transcribe_file',
+  'update_transcription',
+  'edit_transcription_document',
+]);
+
+function truncationHint(name: string): string {
+  if (name.startsWith('list_')) return 'Request fewer items with limit and continue with cursor.';
+  if (TRANSCRIPT_TOOLS.has(name)) {
+    return 'Use export_transcription with format "txt" for the plain transcript, or open it in the VoiceLab app.';
+  }
+  return 'Open the full record in the VoiceLab app.';
+}
+
+/** Cap each text block so one large meeting or transcript cannot flood the client. */
+export function limitToolOutput<T extends { content?: unknown }>(name: string, result: T): T {
+  if (INLINE_FILE_TOOLS.has(name) || !Array.isArray(result.content)) return result;
+  const max = maxToolTextChars();
+  let changed = false;
+  const content = result.content.map((item: any) => {
+    if (item?.type !== 'text' || typeof item.text !== 'string' || item.text.length <= max) return item;
+    changed = true;
+    return {
+      ...item,
+      text:
+        item.text.slice(0, max) +
+        `\n\n[Truncated: showing the first ${max} of ${item.text.length} characters. ${truncationHint(name)}]`,
+    };
+  });
+  return changed ? { ...result, content } : result;
+}
+
+const schemaValidator = new AjvJsonSchemaValidator();
+const argumentValidators = new Map<string, JsonSchemaValidator<unknown>>();
+
+/** Validate tool arguments against the tool's inputSchema (errors go back to the model). */
+export function validateToolArguments(tool: Tool, args: unknown): void {
+  const key = JSON.stringify(tool.inputSchema);
+  let validate = argumentValidators.get(key);
+  if (!validate) {
+    validate = schemaValidator.getValidator<unknown>(tool.inputSchema as JsonSchemaType);
+    argumentValidators.set(key, validate);
+  }
+  const result = validate(args ?? {});
+  if (!result.valid) {
+    throw new ToolInputError(`Invalid arguments for ${tool.name}: ${result.errorMessage}`);
+  }
+}
+
 export function registerTools(
   server: Server,
   modules: Modules,
   verifiedUser?: VerifiedOAuthUser | 'legacy',
   options: ToolsOptions = DEFAULT_TOOLS_OPTIONS
 ) {
+  const toolList = listTools(options);
+  const toolsByName = new Map(toolList.map((tool) => [tool.name, tool]));
+
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: withSecuritySchemes(listTools(options)),
+    tools: withSecuritySchemes(toolList),
   }));
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const name = request.params.name;
+    const tool = toolsByName.get(name);
+    if (!tool) {
+      // Protocol error, not a tool result (MCP spec: unknown tool -> -32602).
+      throw unknownToolError(name);
+    }
     try {
-      return await handleToolCall(
-        request.params.name,
-        request.params.arguments,
-        modules,
-        verifiedUser,
-        options
+      validateToolArguments(tool, request.params.arguments);
+      // extra.signal aborts on notifications/cancelled or when the HTTP client disconnects.
+      const result = await runWithAbortSignal(extra.signal, () =>
+        handleToolCall(name, request.params.arguments, modules, verifiedUser, options)
       );
+      return limitToolOutput(name, result);
     } catch (error: any) {
+      if (error instanceof McpError) throw error;
       return serializeToolError(error);
     }
   });
@@ -998,7 +1086,9 @@ export async function handleToolCall(
       ],
       isError: true,
       _meta: {
-        'mcp/www_authenticate': 'Bearer realm="VoiceLab MCP"',
+        'mcp/www_authenticate': [
+          `Bearer error="insufficient_scope", scope="${REQUIRED_SCOPE}", resource_metadata="${oauthResourceMetadataUrl()}"`,
+        ],
       },
     };
   }
@@ -1048,7 +1138,6 @@ export async function handleToolCall(
       const { idempotency_key: _key, include_audio_base64: includeBase64, ...ttsRequest } = toolArgs;
       const idempotencyKey = toolArgs.idempotency_key || generateUUID();
       const audioBuffer = await tts.generateSpeech(ttsRequest as any, idempotencyKey);
-      const base64Audio = base64Encode(audioBuffer);
       const wav = wavInfo(audioBuffer);
       const sampleRate = wav?.sampleRate ?? 24000;
       const structuredContent: Record<string, unknown> = {
@@ -1061,6 +1150,23 @@ export async function handleToolCall(
         ...(typeof toolArgs.language === 'string' ? { language: toolArgs.language } : {}),
         idempotency_key: idempotencyKey,
       };
+      if (audioBuffer.byteLength > maxInlineBytes()) {
+        // Too large to inline; the API keeps it in the TTS history with a signed audio_url.
+        const mb = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text:
+                `Audio generated (${mb(audioBuffer.byteLength)} MB WAV) but it is over the ${mb(maxInlineBytes())} MB inline limit, so it is not attached. ` +
+                `Get its audio_url with list_tts_generations and get_tts_generation. Idempotency key: ${idempotencyKey}.`,
+            },
+          ],
+          structuredContent: { ...structuredContent, audio_inline: false },
+          ...(includeBase64 === true ? { isError: true } : {}),
+        };
+      }
+      const base64Audio = base64Encode(audioBuffer);
       const text =
         includeBase64 === true
           ? JSON.stringify({
@@ -1152,6 +1258,9 @@ export async function handleToolCall(
 
     case 'export_transcription': {
       const exportBuffer = await stt.exportTranscription(toolArgs.transcription_id as string, toolArgs.format as any);
+      if (exportBuffer.byteLength > maxInlineBytes()) {
+        throw new ToolInputError('The export is too large to return inline. Download it from the VoiceLab app.', 'export_too_large');
+      }
       const base64Export = base64Encode(exportBuffer);
       return {
         content: [
@@ -1408,9 +1517,10 @@ export async function handleToolCall(
   }
 }
 
-function unknownTool(name: string) {
-  return {
-    content: [{ type: 'text', text: `Unknown tool: ${name}` }],
-    isError: true,
-  };
+function unknownToolError(name: string): McpError {
+  return new McpError(ErrorCode.InvalidParams, `Unknown tool: ${String(name).slice(0, 64)}`);
+}
+
+function unknownTool(name: string): never {
+  throw unknownToolError(name);
 }

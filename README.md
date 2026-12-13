@@ -155,6 +155,9 @@ HTTP mode binds to `127.0.0.1:3100` by default (`HOST` / `PORT`). Put nginx (or 
 | `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` | `120` / `60000` | App-level rate limit per client IP (`X-Real-IP` from nginx, else the last `X-Forwarded-For` hop) |
 | `RATE_LIMIT_SUB_MAX` | `RATE_LIMIT_MAX` | Rate limit per OAuth user (`sub`) in the same window |
 | `HOST` / `PORT` | `127.0.0.1` / `3100` | Listen address (keep loopback in production) |
+| `VOICELAB_REQUEST_TIMEOUT_MS` | `300000` | Timeout for each VoiceLab API request (stdio too). Client cancellation also aborts the request |
+| `MCP_MAX_TOOL_TEXT_CHARS` | `200000` | Longer tool text (large meetings, transcripts, lists) is truncated with a hint |
+| `MCP_MAX_INLINE_BYTES` | `16777216` | Largest TTS audio or transcript export returned inline as base64; larger TTS audio points to `get_tts_generation` |
 | **MCP Apps / audio upload** | | |
 | `MCP_ENABLE_UPLOAD_SESSIONS` | _(off)_ | `1` enables upload sessions (requires backend `POST /v1/uploads`): `upload_audio`, `create_upload_session`, `get_upload`, the `ui://voicelab/upload` resource, and the `upload_id` source on `create_meeting` / `speech_to_text` |
 | `UPLOAD_PAGE_URL` | _(empty)_ | Optional HTTPS browser upload page (only with `MCP_ENABLE_UPLOAD_SESSIONS=1`). When set, `upload_audio` returns `${UPLOAD_PAGE_URL}#t=<token>&id=<upload_id>&p=<purpose>` as a no-widget fallback; otherwise it suggests `audio_url` |

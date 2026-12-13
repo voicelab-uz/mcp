@@ -21,7 +21,7 @@
     "start:stdio": "node dist/index.js",
     "start:http": "node dist/index.js --http",
     "test": "npm run build && node dist/smoke-test.js && npm run test:unit",
-    "test:unit": "npx --yes tsx --test src/client.test.ts src/meetings.test.ts src/tools.test.ts src/resources.test.ts src/uploads.test.ts src/analytics.test.ts src/http.test.ts",
+    "test:unit": "npx --yes tsx --test src/client.test.ts src/meetings.test.ts src/tools.test.ts src/resources.test.ts src/uploads.test.ts src/analytics.test.ts src/http.test.ts src/runtime.test.ts",
     "test:e2e": "npm run build && node dist/e2e-test.js",
     "prepublishOnly": "npm run build"
   },

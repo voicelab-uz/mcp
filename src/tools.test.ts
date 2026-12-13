@@ -207,9 +207,11 @@ describe('upload sessions', () => {
   it('upload tools are unknown when MCP_ENABLE_UPLOAD_SESSIONS is off', async () => {
     const { client, call } = setup();
     for (const tool of ['upload_audio', 'create_upload_session', 'get_upload']) {
-      const result: any = await call(tool, { purpose: 'meeting', upload_id: UPLOAD_ID });
-      assert.strictEqual(result.isError, true, tool);
-      assert.match(result.content[0].text, /Unknown tool/);
+      await assert.rejects(call(tool, { purpose: 'meeting', upload_id: UPLOAD_ID }), (error: any) => {
+        assert.strictEqual(error.code, -32602, tool);
+        assert.match(error.message, /Unknown tool/);
+        return true;
+      });
     }
     assert.strictEqual(client.calls.length, 0);
   });
@@ -487,8 +489,7 @@ describe('tool list and _meta', () => {
     const enabled = names({ MCP_ENABLE_SPIKE: '1', SPIKE_ECHO_URL: 'https://echo.example/put' });
     assert.ok(enabled.includes('upload_spike') && enabled.includes('upload_spike_done'));
 
-    const off: any = await setup().call('upload_spike', {});
-    assert.strictEqual(off.isError, true);
+    await assert.rejects(setup().call('upload_spike', {}), (error: any) => error.code === -32602);
     const on: any = await setup({ MCP_ENABLE_SPIKE: '1', SPIKE_ECHO_URL: 'https://echo.example/put' }).call('upload_spike', {});
     assert.ok(!on.isError);
     assert.ok(on._meta['voicelab/spike'].nonce);
