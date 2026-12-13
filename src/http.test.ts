@@ -112,6 +112,19 @@ describe('HTTP transport guards (legacy token)', () => {
     assert.strictEqual(((await res.json()) as any).error.code, 'origin_forbidden');
   });
 
+  it('accepts the audience origin on /mcp', async () => {
+    const res = await mcp(server.url, { Origin: 'https://mcp.voicelab.uz', 'X-Real-IP': '10.0.0.5' });
+    assert.strictEqual(res.status, 200);
+  });
+
+  it('keeps public metadata open to any Origin, without CORS headers', async () => {
+    for (const [path, ip] of [['/health', '10.0.0.6'], ['/.well-known/mcp.json', '10.0.0.7']]) {
+      const res = await fetch(`${server.url}${path}`, { headers: { Origin: 'http://evil.example', 'X-Real-IP': ip } });
+      assert.strictEqual(res.status, 200, path);
+      assert.strictEqual(res.headers.get('access-control-allow-origin'), null, path);
+    }
+  });
+
   it('rejects a foreign Host header with 403', async () => {
     // fetch() cannot override Host, so use node:http directly.
     const { request } = await import('node:http');

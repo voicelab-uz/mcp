@@ -149,14 +149,14 @@ HTTP mode binds to `127.0.0.1:3100` by default (`HOST` / `PORT`). Put nginx (or 
 | **Legacy Auth** | | |
 | `MCP_AUTH_TOKEN` | _(empty)_ | Static Bearer token for non-OpenAI clients (Cursor, Claude, Grok) |
 | **Server Config** | | |
-| `ALLOWED_ORIGINS` | _(empty)_ | Comma-separated browser origins. A request with any other `Origin` header gets 403; requests without `Origin` (server-side clients) are unaffected |
+| `ALLOWED_ORIGINS` | _(empty)_ | Comma-separated browser origins allowed on `/mcp` (and given CORS headers). The `OAUTH_AUDIENCE` origin is always allowed. A `/mcp` request with any other `Origin` gets 403; requests without `Origin` (server-side clients) and the public `/health` and `/.well-known/*` endpoints are unaffected. For local testing with the MCP Inspector, add its origin, e.g. `ALLOWED_ORIGINS=http://localhost:6274` (never in production) |
 | `ALLOWED_HOSTS` | audience host + `127.0.0.1`/`localhost`/`[::1]` with `PORT` | Comma-separated `Host` header values accepted on `/mcp` (DNS-rebinding protection) |
 | `MAX_BODY_BYTES` | `10485760` | Max request body size (10 MiB) |
-| `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` | `120` / `60000` | App-level rate limit per client IP (`X-Real-IP` from nginx, else the last `X-Forwarded-For` hop) |
+| `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` | `120` / `60000` | App-level rate limit per client IP (`X-Real-IP` from nginx, else the last `X-Forwarded-For` hop). If a CDN or load balancer is put in front of nginx, configure nginx's `real_ip` module (`set_real_ip_from` the CDN ranges + `real_ip_header`) so `$remote_addr`, and therefore `X-Real-IP`, is the end client; otherwise every user shares the CDN's IP bucket |
 | `RATE_LIMIT_SUB_MAX` | `RATE_LIMIT_MAX` | Rate limit per OAuth user (`sub`) in the same window |
 | `HOST` / `PORT` | `127.0.0.1` / `3100` | Listen address (keep loopback in production) |
 | `VOICELAB_REQUEST_TIMEOUT_MS` | `300000` | Timeout for each VoiceLab API request (stdio too). Client cancellation also aborts the request |
-| `MCP_MAX_TOOL_TEXT_CHARS` | `200000` | Longer tool text (large meetings, transcripts, lists) is truncated with a hint |
+| `MCP_MAX_TOOL_TEXT_CHARS` | `1000000` | Longer tool text is shortened. JSON stays valid: the largest arrays/strings keep their first items/characters and the object gains `truncated: true`, `truncated_fields` and a `truncation_hint` (e.g. use `limit`/`cursor`). Non-JSON text is cut with a trailing note |
 | `MCP_MAX_INLINE_BYTES` | `16777216` | Largest TTS audio or transcript export returned inline as base64; larger TTS audio points to `get_tts_generation` |
 | **MCP Apps / audio upload** | | |
 | `MCP_ENABLE_UPLOAD_SESSIONS` | _(off)_ | `1` enables upload sessions (requires backend `POST /v1/uploads`): `upload_audio`, `create_upload_session`, `get_upload`, the `ui://voicelab/upload` resource, and the `upload_id` source on `create_meeting` / `speech_to_text` |

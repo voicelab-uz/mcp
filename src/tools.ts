@@ -7,6 +7,8 @@ import {
   Tool,
 } from '@modelcontextprotocol/sdk/types.js';
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
+import { Ajv } from 'ajv';
+import _addFormats from 'ajv-formats';
 import type { JsonSchemaType, JsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/types.js';
 import { LLMModule } from './llm.js';
 import { TTSModule } from './tts.js';
@@ -895,7 +897,7 @@ function positiveEnv(name: string, fallback: number): number {
 
 /** Longest text block returned to the model; longer text is cut with a hint. */
 export function maxToolTextChars(): number {
-  return positiveEnv('MCP_MAX_TOOL_TEXT_CHARS', 200_000);
+  return positiveEnv('MCP_MAX_TOOL_TEXT_CHARS', 1_000_000);
 }
 
 /** Largest audio or export file returned inline as base64. */
@@ -922,39 +924,122 @@ function truncationHint(name: string): string {
   return 'Open the full record in the VoiceLab app.';
 }
 
-/** Cap each text block so one large meeting or transcript cannot flood the client. */
+type JsonPath = Array<string | number>;
+
+/** The longest array or string in a JSON value (by serialized length), with its path. */
+function largestNode(value: unknown, path: JsonPath = []): { path: JsonPath; size: number } | undefined {
+  let best: { path: JsonPath; size: number } | undefined;
+  if (typeof value === 'string' || Array.isArray(value)) {
+    best = { path, size: JSON.stringify(value).length };
+  }
+  if (value && typeof value === 'object') {
+    for (const [key, child] of Object.entries(value)) {
+      const found = largestNode(child, [...path, Array.isArray(value) ? Number(key) : key]);
+      if (found && (!best || found.size > best.size)) best = found;
+    }
+  }
+  return best;
+}
+
+function getAt(root: any, path: JsonPath): any {
+  return path.reduce((node, key) => node[key], root);
+}
+
+function setAt(root: any, path: JsonPath, value: unknown): void {
+  getAt(root, path.slice(0, -1))[path[path.length - 1]] = value;
+}
+
+/**
+ * Shrink a JSON value to fit maxChars while keeping it valid JSON: the largest arrays
+ * keep their first items, the largest strings their first characters. Returns the
+ * truncated fields, or undefined when it cannot fit.
+ */
+function shrinkJson(root: Record<string, unknown>, maxChars: number) {
+  const truncated: Array<{ path: string; kept: number; total: number }> = [];
+  const size = () => JSON.stringify(root, null, 2).length;
+  for (let round = 0; round < 50 && size() > maxChars; round++) {
+    const node = largestNode(root);
+    if (!node || node.path.length === 0 || node.size <= 2) return undefined;
+    const full = getAt(root, node.path) as string | unknown[];
+    let low = 0;
+    let high = full.length - 1;
+    // Largest prefix length that fits (0 when none does; the next round shrinks another node).
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      setAt(root, node.path, full.slice(0, mid));
+      if (size() <= maxChars) low = mid;
+      else high = mid - 1;
+    }
+    setAt(root, node.path, full.slice(0, low));
+    truncated.push({ path: node.path.join('.'), kept: low, total: full.length });
+  }
+  return size() <= maxChars ? truncated : undefined;
+}
+
+/**
+ * Cap each text block so one large meeting or transcript cannot flood the client.
+ * JSON stays valid JSON: arrays and strings are shortened and the object gains
+ * truncated: true plus a pagination hint. Other text is cut with a trailing note.
+ */
 export function limitToolOutput<T extends { content?: unknown }>(name: string, result: T): T {
   if (INLINE_FILE_TOOLS.has(name) || !Array.isArray(result.content)) return result;
   const max = maxToolTextChars();
+  const hint = truncationHint(name);
   let changed = false;
   const content = result.content.map((item: any) => {
     if (item?.type !== 'text' || typeof item.text !== 'string' || item.text.length <= max) return item;
     changed = true;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(item.text);
+    } catch {
+      parsed = undefined;
+    }
+    if (parsed && typeof parsed === 'object') {
+      const root: Record<string, unknown> = Array.isArray(parsed) ? { data: parsed } : { ...(parsed as object) };
+      const marker = { truncated: true, truncation_hint: hint, truncated_fields: [] as unknown[] };
+      // Reserve room for the marker fields, then check the final size.
+      const fields = shrinkJson(root, max - JSON.stringify(marker, null, 2).length - 512);
+      const text = fields && JSON.stringify({ ...root, ...marker, truncated_fields: fields }, null, 2);
+      if (text && text.length <= max) return { ...item, text };
+    }
     return {
       ...item,
-      text:
-        item.text.slice(0, max) +
-        `\n\n[Truncated: showing the first ${max} of ${item.text.length} characters. ${truncationHint(name)}]`,
+      text: item.text.slice(0, max) + `\n\n[Truncated: showing the first ${max} of ${item.text.length} characters. ${hint}]`,
     };
   });
   return changed ? { ...result, content } : result;
 }
 
-const schemaValidator = new AjvJsonSchemaValidator();
+// The SDK's default Ajv settings plus coerceTypes, so "10" / "true" from models still work.
+const coercingAjv = new Ajv({ strict: false, validateFormats: true, validateSchema: false, allErrors: true, coerceTypes: true });
+(_addFormats as unknown as (ajv: Ajv) => Ajv)(coercingAjv);
+const schemaValidator = new AjvJsonSchemaValidator(coercingAjv);
 const argumentValidators = new Map<string, JsonSchemaValidator<unknown>>();
 
-/** Validate tool arguments against the tool's inputSchema (errors go back to the model). */
-export function validateToolArguments(tool: Tool, args: unknown): void {
+/**
+ * Validate tool arguments against the tool's inputSchema (errors go back to the model).
+ * Returns a coerced copy: null-valued keys are dropped (treated as omitted) and
+ * numeric/boolean strings become numbers/booleans. The request is not mutated.
+ */
+export function validateToolArguments(tool: Tool, args: unknown): Record<string, unknown> {
   const key = JSON.stringify(tool.inputSchema);
   let validate = argumentValidators.get(key);
   if (!validate) {
     validate = schemaValidator.getValidator<unknown>(tool.inputSchema as JsonSchemaType);
     argumentValidators.set(key, validate);
   }
-  const result = validate(args ?? {});
+  const copy: any = structuredClone(args ?? {});
+  if (copy && typeof copy === 'object' && !Array.isArray(copy)) {
+    for (const [name, value] of Object.entries(copy)) {
+      if (value === null) delete copy[name];
+    }
+  }
+  const result = validate(copy);
   if (!result.valid) {
     throw new ToolInputError(`Invalid arguments for ${tool.name}: ${result.errorMessage}`);
   }
+  return copy;
 }
 
 export function registerTools(
@@ -978,10 +1063,10 @@ export function registerTools(
       throw unknownToolError(name);
     }
     try {
-      validateToolArguments(tool, request.params.arguments);
+      const args = validateToolArguments(tool, request.params.arguments);
       // extra.signal aborts on notifications/cancelled or when the HTTP client disconnects.
       const result = await runWithAbortSignal(extra.signal, () =>
-        handleToolCall(name, request.params.arguments, modules, verifiedUser, options)
+        handleToolCall(name, args, modules, verifiedUser, options)
       );
       return limitToolOutput(name, result);
     } catch (error: any) {

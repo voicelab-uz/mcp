@@ -51,6 +51,13 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
+/** Origins accepted on /mcp: ALLOWED_ORIGINS plus this server's own (audience) origin. */
+const MCP_ALLOWED_ORIGINS = [...ALLOWED_ORIGINS];
+try {
+  MCP_ALLOWED_ORIGINS.push(new URL(OAUTH_AUDIENCE).origin);
+} catch {
+  // invalid audience: ALLOWED_ORIGINS only
+}
 /** Host header values accepted on /mcp (DNS rebinding protection). Defaults are set in startHttp. */
 const ALLOWED_HOSTS = (process.env.ALLOWED_HOSTS || '')
   .split(',')
@@ -98,14 +105,14 @@ function applySecurityHeaders(res: ServerResponse): void {
   res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
 }
 
-function applyCors(req: IncomingMessage, res: ServerResponse): boolean {
+function applyCors(req: IncomingMessage, res: ServerResponse, path: string): boolean {
   const origin = req.headers.origin;
   if (!origin) {
     // Server-side clients (Claude, ChatGPT, Cursor, Claude Code) send no Origin.
     return true;
   }
-  // MCP spec: validate Origin and answer 403 to anything not allowlisted (DNS rebinding).
-  if (ALLOWED_ORIGINS.includes(origin)) {
+  // MCP spec: validate Origin on /mcp and answer 403 to anything not allowlisted (DNS rebinding).
+  if (MCP_ALLOWED_ORIGINS.includes(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
@@ -115,6 +122,10 @@ function applyCors(req: IncomingMessage, res: ServerResponse): boolean {
     );
     res.setHeader('Access-Control-Expose-Headers', 'mcp-session-id');
     res.setHeader('Access-Control-Max-Age', '86400');
+    return true;
+  }
+  if (path !== '/mcp') {
+    // Public metadata (/health, /.well-known/*) stays readable; no CORS headers for unknown origins.
     return true;
   }
   console.error(`Rejected Origin: ${origin.slice(0, 100).replace(/[^\x20-\x7e]/g, '?')}`);
@@ -330,7 +341,7 @@ async function handleMcpRequest(
     // SDK DNS-rebinding protection: Host must be ours; Origin (when sent) allowlisted.
     enableDnsRebindingProtection: true,
     allowedHosts: ALLOWED_HOSTS,
-    allowedOrigins: ALLOWED_ORIGINS,
+    allowedOrigins: MCP_ALLOWED_ORIGINS,
   });
   await server.connect(transport);
   logMcpMethods(transport);
@@ -403,7 +414,10 @@ async function startHttp(): Promise<void> {
         return;
       }
 
-      const corsOk = applyCors(req, res);
+      const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      const path = url.pathname.replace(/\/+$/, '') || '/';
+
+      const corsOk = applyCors(req, res, path);
       if (!corsOk) {
         sendApiError(res, 403, 'origin_forbidden', 'Origin not allowed');
         return;
@@ -420,8 +434,6 @@ async function startHttp(): Promise<void> {
         return;
       }
 
-      const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-      const path = url.pathname.replace(/\/+$/, '') || '/';
 
       if (path === '/' || path === '/health') {
         if (req.method !== 'GET' && req.method !== 'HEAD') {

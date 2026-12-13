@@ -92,6 +92,35 @@ describe('argument validation', () => {
     }
   });
 
+  it('coerces numeric and boolean strings and drops null keys before the handler runs', async () => {
+    const calls = mockFetch(async () => json({ data: [], next_cursor: null }));
+    const client = await connect();
+    const result: any = await client.callTool({
+      name: 'list_meetings',
+      arguments: { limit: '10', cursor: null },
+    });
+    assert.ok(!result.isError, JSON.stringify(result));
+    const url = new URL(calls[0].url);
+    assert.strictEqual(url.searchParams.get('limit'), '10');
+    assert.strictEqual(url.searchParams.has('cursor'), false);
+
+    const stt: any = await client.callTool({
+      name: 'speech_to_text',
+      arguments: { language: 'en', audio_url: 'https://example.com/a.mp3', include_speakers: 'true', idempotency_key: null },
+    });
+    assert.ok(!stt.isError, JSON.stringify(stt));
+    const form = calls[1].init.body as FormData;
+    assert.strictEqual(form.get('include_speakers'), 'true');
+  });
+
+  it('coerces into a copy and still rejects values that cannot be coerced', () => {
+    const tool = listTools().find((t) => t.name === 'list_meetings')!;
+    const args = { limit: '10', cursor: null };
+    assert.deepStrictEqual(validateToolArguments(tool, args), { limit: 10 });
+    assert.deepStrictEqual(args, { limit: '10', cursor: null });
+    assert.throws(() => validateToolArguments(tool, { limit: 'ten' }), /Invalid arguments for list_meetings/);
+  });
+
   it('accepts valid arguments', async () => {
     const calls = mockFetch(async () => json({ data: [], next_cursor: null }));
     const client = await connect();
@@ -141,22 +170,43 @@ describe('upstream timeout and cancellation', () => {
 });
 
 describe('output size caps', () => {
-  it('truncates large meeting output with a hint', async () => {
-    process.env.MCP_MAX_TOOL_TEXT_CHARS = '1000';
-    mockFetch(async () => json({ meeting: { id: 'm1', transcript: 'x'.repeat(5000) } }));
+  it('truncates a large meeting into valid JSON with a hint', async () => {
+    process.env.MCP_MAX_TOOL_TEXT_CHARS = '3000';
+    mockFetch(async () => json({ meeting: { id: 'm1', title: 'Weekly', transcript: 'x'.repeat(20000) } }));
     const client = await connect();
     const result: any = await client.callTool({ name: 'get_meeting', arguments: { meeting_id: 'm1' } });
     const text: string = result.content[0].text;
-    assert.ok(text.length < 1300, `length ${text.length}`);
-    assert.match(text, /\[Truncated: showing the first 1000 of \d+ characters\. Open the full record in the VoiceLab app\.\]$/);
+    assert.ok(text.length <= 3000, `length ${text.length}`);
+    const body = JSON.parse(text);
+    assert.strictEqual(body.truncated, true);
+    assert.strictEqual(body.meeting.id, 'm1');
+    assert.strictEqual(body.meeting.title, 'Weekly');
+    assert.ok(body.meeting.transcript.length > 1000 && body.meeting.transcript.length < 20000);
+    assert.deepStrictEqual(body.truncated_fields, [
+      { path: 'meeting.transcript', kept: body.meeting.transcript.length, total: 20000 },
+    ]);
+    assert.match(body.truncation_hint, /VoiceLab app/);
   });
 
-  it('suggests limit and cursor for large lists', async () => {
-    process.env.MCP_MAX_TOOL_TEXT_CHARS = '100';
-    mockFetch(async () => json({ data: Array.from({ length: 50 }, (_, i) => ({ id: `m${i}` })), next_cursor: 'c' }));
+  it('keeps the first list items, next_cursor and a limit/cursor hint', async () => {
+    process.env.MCP_MAX_TOOL_TEXT_CHARS = '2000';
+    mockFetch(async () => json({ data: Array.from({ length: 200 }, (_, i) => ({ id: `m${i}` })), next_cursor: 'c' }));
     const client = await connect();
     const result: any = await client.callTool({ name: 'list_meetings', arguments: {} });
-    assert.match(result.content[0].text, /Request fewer items with limit and continue with cursor\.\]$/);
+    const body = JSON.parse(result.content[0].text);
+    assert.ok(result.content[0].text.length <= 2000);
+    assert.strictEqual(body.truncated, true);
+    assert.strictEqual(body.next_cursor, 'c');
+    assert.strictEqual(body.data[0].id, 'm0');
+    assert.ok(body.data.length > 5 && body.data.length < 200);
+    assert.match(body.truncation_hint, /limit and continue with cursor/);
+  });
+
+  it('leaves output under the cap untouched', async () => {
+    mockFetch(async () => json({ data: [{ id: 'm1' }], next_cursor: null }));
+    const client = await connect();
+    const result: any = await client.callTool({ name: 'list_meetings', arguments: {} });
+    assert.strictEqual(JSON.parse(result.content[0].text).truncated, undefined);
   });
 
   it('does not inline text-to-speech audio over the inline limit', async () => {
