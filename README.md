@@ -164,6 +164,36 @@ HTTP mode binds to `127.0.0.1:3100` by default (`HOST` / `PORT`). Put nginx (or 
 | `MCP_WIDGET_DOMAIN` | `https://mcp.voicelab.uz` | ChatGPT `openai/widgetDomain` for ui:// resources |
 | `MCP_ENABLE_SPIKE` / `SPIKE_ECHO_URL` | _(off)_ | Staging only: `1` + an HTTPS echo URL exposes the Phase 0 spike tool/resource. See [docs/MCP_APPS_SPIKE.md](./docs/MCP_APPS_SPIKE.md) |
 
+#### Token exchange (replaces the `voicelab_api_key` claim)
+
+When configured, the server no longer reads an API key from the access token. For each OAuth request it exchanges the
+user's MCP access token at the VoiceLab token endpoint (RFC 8693, `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`,
+`subject_token_type=…:access_token`, `resource=<API origin>`) as the confidential client `TOKEN_EXCHANGE_CLIENT_ID`
+using `client_secret_basic`, and calls the API with the returned short-lived credential.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `TOKEN_EXCHANGE_CLIENT_ID` | _(empty)_ | Confidential client id registered on the VoiceLab authorization server |
+| `TOKEN_EXCHANGE_CLIENT_SECRET_FILE` | _(empty)_ | Path to a file holding the client secret. Alternatively use the systemd credential `token-exchange-client-secret` (`LoadCredential=token-exchange-client-secret:/path`), read from `$CREDENTIALS_DIRECTORY`. The secret is never read from a plain environment variable and never logged |
+| `TOKEN_EXCHANGE_ENDPOINT` | `${OAUTH_ISSUER}/oauth/token` | Token endpoint (HTTPS; plain HTTP only on loopback) |
+| `TOKEN_EXCHANGE_RESOURCE` | origin of `VOICELAB_BASE_URL` | `resource` requested for the downstream credential |
+| `TOKEN_EXCHANGE_CACHE_MAX` / `TOKEN_EXCHANGE_TIMEOUT_MS` | `10000` / `10000` | LRU size of the credential cache; exchange request timeout |
+
+- Exchange is on only when both the client id and the secret are present; exactly one of them fails startup.
+  Without it, the server keeps using the legacy `voicelab_api_key` claim.
+- Credentials are cached per (`sub`, grant, scopes) until one minute before `expires_in`; concurrent requests share one
+  exchange. The grant is the token's `grant_id` claim, or a hash of the token when the issuer sets none.
+- `invalid_grant` / HTTP 401 from the exchange means the user's grant was revoked: the client gets HTTP 401 with
+  `WWW-Authenticate: Bearer …, error="invalid_token"` and reconnects. Other failures (including `invalid_client`) return 503.
+
+Example systemd drop-in (placeholder values):
+
+```ini
+[Service]
+Environment="TOKEN_EXCHANGE_CLIENT_ID=<client-id>"
+LoadCredential=token-exchange-client-secret:/etc/voicelab-mcp/token-exchange-client-secret
+```
+
 #### Dual Authentication Mode
 
 The server supports **both OAuth 2.1 and legacy Bearer tokens** simultaneously:

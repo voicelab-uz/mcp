@@ -1,7 +1,9 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer, type Server as HttpServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
@@ -26,18 +28,18 @@ function waitForExit(child: ChildProcess): Promise<{ code: number | null; stderr
   return new Promise((resolve) => child.on('exit', (code) => resolve({ code, stderr })));
 }
 
-async function startHttp(env: Record<string, string>): Promise<{ child: ChildProcess; url: string }> {
+async function startHttp(env: Record<string, string>): Promise<{ child: ChildProcess; url: string; logs: () => string }> {
   const port = randomPort();
   const child = run(['--http'], { ...BASE_ENV, PORT: String(port), ...env });
+  let out = '';
   await new Promise<void>((resolve, reject) => {
-    let out = '';
     child.stderr!.on('data', (d) => {
       out += d;
       if (out.includes('listening on')) resolve();
     });
     child.on('exit', (code) => reject(new Error(`server exited ${code}: ${out}`)));
   });
-  return { child, url: `http://127.0.0.1:${port}` };
+  return { child, url: `http://127.0.0.1:${port}`, logs: () => out };
 }
 
 const LIST_TOOLS = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
@@ -225,6 +227,98 @@ describe('HTTP OAuth challenges', () => {
       statuses.push((await mcp(server.url, { 'X-Real-IP': `10.1.0.${i}` }, bearer)).status);
     }
     assert.deepStrictEqual(statuses, [200, 200, 429]);
+  });
+});
+
+describe('HTTP token exchange (mocked back)', () => {
+  const SECRET = 'e2e-client-secret-value';
+  const DOWNSTREAM = 'downstream-credential-value';
+  const audience = 'https://mcp.test.example';
+  let server: { child: ChildProcess; url: string; logs: () => string };
+  let back: HttpServer;
+  let issuer: string;
+  let privateKey: CryptoKey;
+  const exchanges: Array<{ auth: string; form: URLSearchParams }> = [];
+
+  before(async () => {
+    const pair = await generateKeyPair('RS256');
+    privateKey = pair.privateKey as CryptoKey;
+    const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'k1', alg: 'RS256', use: 'sig' };
+    back = createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/oauth/token' && req.method === 'POST') {
+        let raw = '';
+        req.on('data', (d) => (raw += d));
+        req.on('end', () => {
+          const form = new URLSearchParams(raw);
+          exchanges.push({ auth: req.headers.authorization ?? '', form });
+          const subject = JSON.parse(
+            Buffer.from((form.get('subject_token') ?? '').split('.')[1] ?? '', 'base64url').toString() || '{}'
+          );
+          if (subject.sub === 'voicelab|revoked') {
+            res.statusCode = 400;
+            res.end(JSON.stringify({ error: 'invalid_grant' }));
+            return;
+          }
+          res.end(JSON.stringify({ access_token: DOWNSTREAM, token_type: 'Bearer', expires_in: 600 }));
+        });
+        return;
+      }
+      res.end(JSON.stringify({ keys: [jwk] }));
+    });
+    await new Promise<void>((resolve) => back.listen(0, '127.0.0.1', resolve));
+    issuer = `http://127.0.0.1:${(back.address() as { port: number }).port}`;
+    const dir = mkdtempSync(join(tmpdir(), 'vl-mcp-e2e-'));
+    writeFileSync(join(dir, 'token-exchange-client-secret'), SECRET);
+    server = await startHttp({
+      OAUTH_ISSUER: issuer,
+      OAUTH_AUDIENCE: audience,
+      TOKEN_EXCHANGE_CLIENT_ID: 'voicelab-mcp-server',
+      CREDENTIALS_DIRECTORY: dir,
+    });
+  });
+  after(() => {
+    server.child.kill();
+    back.close();
+  });
+
+  function token(sub: string) {
+    // No voicelab_api_key claim: the exchange supplies the downstream credential.
+    return new SignJWT({ scope: 'openid mcp:tools' })
+      .setProtectedHeader({ alg: 'RS256', kid: 'k1' })
+      .setIssuer(issuer)
+      .setAudience(audience)
+      .setSubject(sub)
+      .setExpirationTime('5m')
+      .sign(privateKey);
+  }
+
+  it('accepts a token without the API key claim and exchanges it once', async () => {
+    const jwt = await token('voicelab|active');
+    for (let i = 0; i < 2; i++) {
+      const res = await mcp(server.url, { 'X-Real-IP': '10.2.0.1' }, `Bearer ${jwt}`);
+      assert.strictEqual(res.status, 200);
+    }
+    assert.strictEqual(exchanges.length, 1, 'second request uses the cache');
+    assert.strictEqual(exchanges[0].form.get('subject_token'), jwt);
+    assert.strictEqual(
+      Buffer.from(exchanges[0].auth.replace(/^Basic /, ''), 'base64').toString(),
+      `voicelab-mcp-server:${SECRET}`
+    );
+  });
+
+  it('answers 401 invalid_token when back reports the grant revoked', async () => {
+    const res = await mcp(server.url, { 'X-Real-IP': '10.2.0.2' }, `Bearer ${await token('voicelab|revoked')}`);
+    assert.strictEqual(res.status, 401);
+    const challenge = res.headers.get('www-authenticate') ?? '';
+    assert.match(challenge, /error="invalid_token"/);
+    assert.match(challenge, /resource_metadata="https:\/\/mcp\.test\.example\/\.well-known\/oauth-protected-resource"/);
+  });
+
+  it('never logs the client secret or the downstream credential', () => {
+    assert.match(server.logs(), /Token exchange: enabled/);
+    assert.ok(!server.logs().includes(SECRET));
+    assert.ok(!server.logs().includes(DOWNSTREAM));
   });
 });
 

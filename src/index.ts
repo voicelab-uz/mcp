@@ -13,12 +13,15 @@ import {
   getOAuthResourceMetadata, 
   getWWWAuthenticateHeader, 
   getInsufficientScopeHeader,
+  getInvalidTokenHeader,
+  bearerToken,
   hasRequiredScope,
   REQUIRED_SCOPE,
   verifyRequest,
 } from './oauth.js';
 import { VERSION } from './version.js';
 import { createMcpAnalytics } from './analytics.js';
+import { loadTokenExchangeConfig, TokenExchanger, TokenExchangeError } from './token-exchange.js';
 
 const MCP_ANALYTICS = createMcpAnalytics(process.env);
 let shuttingDown = false;
@@ -76,6 +79,16 @@ if (!FALLBACK_API_KEY && !OAUTH_ISSUER) {
   process.exit(1);
 }
 
+// RFC 8693 token exchange for the downstream credential (replaces the voicelab_api_key claim).
+let TOKEN_EXCHANGER: TokenExchanger | undefined;
+try {
+  const exchangeConfig = loadTokenExchangeConfig(process.env, OAUTH_ISSUER || undefined, BASE_URL);
+  TOKEN_EXCHANGER = exchangeConfig ? new TokenExchanger(exchangeConfig) : undefined;
+} catch (error) {
+  console.error('Error: invalid token exchange configuration:', error instanceof Error ? error.message : 'unknown');
+  process.exit(1);
+}
+
 /**
  * Create MCP server with per-user or fallback API key
  * 
@@ -91,6 +104,7 @@ function getOAuthConfig(): OAuthConfig {
     issuer: OAUTH_ISSUER || undefined,
     audience: OAUTH_AUDIENCE || undefined,
     legacyToken: MCP_AUTH_TOKEN || undefined,
+    apiKeyClaimOptional: TOKEN_EXCHANGER !== undefined,
   };
 }
 
@@ -383,6 +397,8 @@ async function startHttp(): Promise<void> {
     console.error('  Per-user billing: API keys extracted from JWTs');
   }
   
+  console.error(`Token exchange: ${TOKEN_EXCHANGER ? 'enabled (voicelab_api_key claim not used)' : 'not configured (using the voicelab_api_key claim)'}`);
+
   if (MCP_AUTH_TOKEN) {
     console.error('Legacy auth: static Bearer token enabled for fallback');
   }
@@ -500,7 +516,22 @@ async function startHttp(): Promise<void> {
 
         // Extract API key: per-user from OAuth JWT, or fallback for legacy
         let apiKey: string;
-        if (verified !== 'legacy' && verified.voicelab_api_key) {
+        if (verified !== 'legacy' && TOKEN_EXCHANGER) {
+          // Exchange the user's MCP token for a short-lived downstream credential.
+          try {
+            apiKey = await TOKEN_EXCHANGER.credentialFor(bearerToken(req) ?? '', verified);
+          } catch (error) {
+            if (error instanceof TokenExchangeError && error.kind === 'revoked') {
+              res.setHeader('WWW-Authenticate', getInvalidTokenHeader(authConfig));
+              sendApiError(res, 401, 'invalid_token', 'The VoiceLab connection was revoked. Reconnect VoiceLab.');
+              return;
+            }
+            console.error('Token exchange unavailable:', error instanceof Error ? error.message : 'unknown');
+            res.setHeader('Retry-After', '5');
+            sendApiError(res, 503, 'token_exchange_unavailable', 'Temporarily unable to authorize the request');
+            return;
+          }
+        } else if (verified !== 'legacy' && verified.voicelab_api_key) {
           // OAuth user - use their personal API key from JWT (per-user billing)
           apiKey = verified.voicelab_api_key;
           console.error(`OAuth user: ${verified.sub} (using per-user API key)`);
