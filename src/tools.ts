@@ -17,6 +17,7 @@ import { VoicesModule } from './voices.js';
 import { VoiceIsolatorModule } from './isolator.js';
 import { RealtimeModule } from './realtime.js';
 import { MeetingsModule, meetingTools } from './meetings.js';
+import { type InsightsModule, insightsTools } from './insights.js';
 import { UploadsModule, UPLOAD_ID_PATTERN, isUploadPurpose, type UploadSessionResponse, type UploadPurpose } from './uploads.js';
 import { type AudioSource } from './audio-source.js';
 import { type AppsConfig, DEFAULT_API_ORIGIN, DEFAULT_WIDGET_DOMAIN } from './apps-config.js';
@@ -34,12 +35,14 @@ export interface Modules {
   isolator: VoiceIsolatorModule;
   realtime: RealtimeModule;
   meetings: MeetingsModule;
+  insights?: InsightsModule;
   /** Optional; upload tools error without it. */
   uploads?: UploadsModule;
 }
 
 export interface ToolsOptions {
   apps: AppsConfig;
+  insights?: boolean;
 }
 
 const DEFAULT_TOOLS_OPTIONS: ToolsOptions = {
@@ -66,7 +69,7 @@ function oauthResourceMetadataUrl(): string {
  * receive a sanitized challenge so ChatGPT/Codex can relink the connection.
  * Other upstream and local errors retain the existing response shape.
  */
-export function serializeToolError(error: unknown) {
+export function serializeToolError(error: unknown, isInsights = false) {
   const upstream = error instanceof VoiceLabError ? error : undefined;
   const isAuthenticationFailure = upstream !== undefined && (
     upstream.statusCode === 401 ||
@@ -75,6 +78,19 @@ export function serializeToolError(error: unknown) {
   );
 
   if (isAuthenticationFailure) {
+    if (isInsights) {
+      return {
+        content: [{
+          type: 'text' as const,
+          text: JSON.stringify({
+            error: 'The Insights API key is invalid or expired. Update the Insights key in your client configuration.',
+            code: 'invalid_insights_api_key',
+            statusCode: 401,
+          }),
+        }],
+        isError: true,
+      };
+    }
     return {
       content: [
         {
@@ -396,6 +412,7 @@ export function listTools(options: ToolsOptions = DEFAULT_TOOLS_OPTIONS): Tool[]
     ...(uploads ? tools.map(withUploadIdSource) : tools),
     ...(uploads ? uploadTools : []),
     ...fileParamTools,
+    ...(options.insights ? insightsTools : []),
     ...(options.apps.spike ? spikeTools : []),
   ];
 }
@@ -1071,7 +1088,7 @@ export function registerTools(
       return limitToolOutput(name, result);
     } catch (error: any) {
       if (error instanceof McpError) throw error;
-      return serializeToolError(error);
+      return serializeToolError(error, name.startsWith('insights_'));
     }
   });
 }
@@ -1098,6 +1115,12 @@ export async function handleToolCall(
 ) {
   const toolArgs = (args || {}) as Record<string, any>;
   const { llm, tts, stt, voices, isolator, realtime, meetings } = modules;
+
+  if (name.startsWith('insights_')) {
+    if (!modules.insights) return unknownTool(name);
+    const result = await modules.insights.call(name, toolArgs);
+    return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }] };
+  }
 
   // Handle get_profile (OpenAI profile tool)
   if (name === 'get_profile') {

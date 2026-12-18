@@ -5,11 +5,15 @@ import { existsSync } from 'node:fs';
 import { createServer, type Server as HttpServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { getWWWAuthenticateHeader, getInsufficientScopeHeader } from './oauth.js';
 
 // Runs the built server (npm test builds first) as a real process.
 const ENTRY = fileURLToPath(new URL('../dist/index.js', import.meta.url));
 const TOKEN = 'test-legacy-token-0123456789';
+const INSIGHTS_KEY = `vlk_${'a'.repeat(43)}`;
+const INSIGHTS_HEADER = { 'X-VoiceLab-Insights-Key': INSIGHTS_KEY };
 const BASE_ENV = { PATH: process.env.PATH ?? '', VOICELAB_API_KEY: 'vlk_test_dummy', HOST: '127.0.0.1' };
 
 function randomPort(): number {
@@ -42,16 +46,21 @@ async function startHttp(env: Record<string, string>): Promise<{ child: ChildPro
 
 const LIST_TOOLS = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
 
-function mcp(url: string, headers: Record<string, string> = {}, auth = `Bearer ${TOKEN}`) {
+function mcp(
+  url: string,
+  headers: Record<string, string> = {},
+  auth: string | null = `Bearer ${TOKEN}`,
+  body = LIST_TOOLS
+) {
   return fetch(`${url}/mcp`, {
     method: 'POST',
     headers: {
-      Authorization: auth,
+      ...(auth ? { Authorization: auth } : {}),
       Accept: 'application/json, text/event-stream',
       'Content-Type': 'application/json',
       ...headers,
     },
-    body: LIST_TOOLS,
+    body,
   });
 }
 
@@ -82,6 +91,30 @@ describe('HTTP startup', () => {
     child.kill();
     assert.match(out, /"serverInfo":\{"name":"voicelab-mcp"/);
   });
+
+  it('serves both general and Insights tools on stdio when both keys are configured', async (t) => {
+    const client = new Client({ name: 'stdio-test', version: 'test' });
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [ENTRY],
+      env: { ...BASE_ENV, VOICELAB_INSIGHTS_API_KEY: INSIGHTS_KEY },
+    });
+    t.after(() => client.close());
+    await client.connect(transport);
+
+    const names = (await client.listTools()).tools.map((tool) => tool.name);
+    assert.ok(names.includes('text_to_speech'));
+    assert.ok(names.includes('insights_list_calls'));
+  });
+
+  it('still requires the general API key on stdio when an Insights key is configured', async () => {
+    const result = await waitForExit(run([], {
+      ...BASE_ENV, VOICELAB_API_KEY: '', VOICELAB_INSIGHTS_API_KEY: INSIGHTS_KEY,
+    }));
+    assert.strictEqual(result.code, 1);
+    assert.match(result.stderr, /VOICELAB_API_KEY/);
+    assert.ok(!result.stderr.includes(INSIGHTS_KEY));
+  });
 });
 
 describe('HTTP transport guards (legacy token)', () => {
@@ -104,6 +137,7 @@ describe('HTTP transport guards (legacy token)', () => {
   it('accepts an allowlisted Origin', async () => {
     const res = await mcp(server.url, { Origin: 'https://chatgpt.com', 'X-Real-IP': '10.0.0.2' });
     assert.strictEqual(res.status, 200);
+    assert.match(res.headers.get('access-control-allow-headers') ?? '', /\bx-voicelab-insights-key\b/i);
   });
 
   it('rejects any other Origin with 403 (DNS rebinding)', async () => {
@@ -164,6 +198,53 @@ describe('HTTP transport guards (legacy token)', () => {
   });
 });
 
+describe('HTTP Insights credential isolation', () => {
+  let server: { child: ChildProcess; url: string };
+  before(async () => {
+    server = await startHttp({
+      MCP_AUTH_TOKEN: TOKEN,
+      VOICELAB_INSIGHTS_API_KEY: INSIGHTS_KEY,
+    });
+  });
+  after(() => server.child.kill());
+
+  it('does not accept an Insights key as MCP authentication', async () => {
+    for (const auth of [null, `Bearer ${INSIGHTS_KEY}`]) {
+      const res = await mcp(server.url, INSIGHTS_HEADER, auth);
+      assert.strictEqual(res.status, 401);
+      assert.ok(!(await res.text()).includes(INSIGHTS_KEY));
+    }
+  });
+
+  it('discovers Insights tools only on the request supplying the key', async () => {
+    const authorized = await mcp(server.url, INSIGHTS_HEADER);
+    assert.strictEqual(authorized.status, 200);
+    const listing = await authorized.text();
+    assert.match(listing, /"name"\s*:\s*"insights_list_calls"/);
+    assert.match(listing, /"name"\s*:\s*"text_to_speech"/);
+    assert.ok(!listing.includes(INSIGHTS_KEY));
+
+    const noKey = await mcp(server.url);
+    assert.strictEqual(noKey.status, 200);
+    assert.doesNotMatch(await noKey.text(), /"name"\s*:\s*"insights_list_calls"/);
+
+    const call = await mcp(server.url, {}, undefined, JSON.stringify({
+      jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'insights_list_calls', arguments: {} },
+    }));
+    assert.match(await call.text(), /"code"\s*:\s*-32602/);
+  });
+
+  it('rejects malformed or combined duplicate Insights credentials without echoing either key', async () => {
+    for (const header of ['not-a-key', `${INSIGHTS_KEY}, ${INSIGHTS_KEY}`]) {
+      const res = await mcp(server.url, { 'X-VoiceLab-Insights-Key': header });
+      assert.strictEqual(res.status, 400);
+      const body = await res.text();
+      assert.match(body, /invalid_insights_api_key/);
+      assert.ok(!body.includes(header));
+    }
+  });
+});
+
 describe('HTTP OAuth challenges', () => {
   let server: { child: ChildProcess; url: string };
   let jwks: HttpServer;
@@ -212,10 +293,21 @@ describe('HTTP OAuth challenges', () => {
   });
 
   it('403 insufficient_scope when the token lacks mcp:tools', async () => {
-    const res = await mcp(server.url, {}, `Bearer ${await token('user_noscope', 'openid email')}`);
+    const res = await mcp(server.url, INSIGHTS_HEADER, `Bearer ${await token('user_noscope', 'openid email')}`);
     assert.strictEqual(res.status, 403);
     assert.match(res.headers.get('www-authenticate') ?? '', /error="insufficient_scope", scope="mcp:tools"/);
     assert.strictEqual(((await res.json()) as any).error.code, 'insufficient_scope');
+  });
+
+  it('discovers Insights with a valid MCP OAuth session and an explicit Insights key', async () => {
+    const bearer = `Bearer ${await token('user_insights', 'openid mcp:tools')}`;
+    const withKey = await mcp(server.url, INSIGHTS_HEADER, bearer);
+    assert.strictEqual(withKey.status, 200);
+    assert.match(await withKey.text(), /"name"\s*:\s*"insights_list_calls"/);
+
+    const noKey = await mcp(server.url, {}, bearer);
+    assert.strictEqual(noKey.status, 200);
+    assert.doesNotMatch(await noKey.text(), /"name"\s*:\s*"insights_list_calls"/);
   });
 
   it('rate-limits per sub across IPs', async () => {

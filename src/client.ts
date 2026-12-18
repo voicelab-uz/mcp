@@ -150,6 +150,7 @@ export class VoiceLabClient {
       headers?: Record<string, string>;
       body?: unknown;
       query?: Record<string, string>;
+      redirect?: RequestInit['redirect'];
     } = {}
   ): Promise<T> {
     const url = buildSafeUrl(this.baseUrl, path);
@@ -173,6 +174,7 @@ export class VoiceLabClient {
       headers,
       body: options.body ? JSON.stringify(options.body) : undefined,
       signal: this.signal(),
+      ...(options.redirect ? { redirect: options.redirect } : {}),
     });
 
     if (!response.ok) {

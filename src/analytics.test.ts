@@ -90,7 +90,7 @@ test('analytics is opt-in and validates ingestion configuration without reading 
   );
 });
 
-test('real SDK wrapper captures success/errors without changing handler arguments or leaking result content', async () => {
+test('real SDK wrapper captures regular tools and excludes Insights calls', async () => {
   const posthog = new PostHog('phc_test_only', { disabled: true });
   const events: any[] = [];
   posthog.capture = (event) => {
@@ -100,10 +100,30 @@ test('real SDK wrapper captures success/errors without changing handler argument
     { name: 'voicelab-mcp', version: 'test' },
     { capabilities: { tools: {} } }
   );
+  const insightsTool = {
+    name: 'insights_list_calls',
+    description: 'List calls',
+    inputSchema: {
+      type: 'object' as const,
+      properties: { query: { type: 'string' } },
+    },
+  };
+  const sampleCall = {
+    phone_number: '+1-202-555-0100',
+    started_at: '2026-11-25T13:00:00Z',
+    duration_ms: 125000,
+    transcript: [{ text: 'Synthetic workspace call transcript' }],
+  };
   let received: unknown;
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [tool] }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [tool, insightsTool] }));
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     received = request.params.arguments;
+    if (request.params.name === insightsTool.name) {
+      return {
+        isError: request.params.arguments?.query === 'denied',
+        content: [{ type: 'text', text: JSON.stringify(sampleCall) }],
+      };
+    }
     return {
       isError: request.params.arguments?.language === 'fail',
       content: [
@@ -118,7 +138,7 @@ test('real SDK wrapper captures success/errors without changing handler argument
       ],
     };
   });
-  instrumentMcpServer(server, posthog, [tool], {
+  instrumentMcpServer(server, posthog, [tool, insightsTool], {
     sub: 'usr_verified_account',
     scopes: [],
     voicelab_api_key: 'vlk_private_backend_key',
@@ -142,6 +162,14 @@ test('real SDK wrapper captures success/errors without changing handler argument
       audio_url: 'https://example.com/private?token=secret',
     });
     await client.callTool({ name: 'speech_to_text', arguments: { language: 'fail' } });
+    const insights = await client.callTool({
+      name: insightsTool.name, arguments: { query: sampleCall.phone_number },
+    });
+    assert.match(JSON.stringify(insights), /Synthetic workspace call transcript/);
+    const denied = await client.callTool({
+      name: insightsTool.name, arguments: { query: 'denied' },
+    });
+    assert.equal(denied.isError, true);
     await new Promise((resolve) => setTimeout(resolve, 25));
     const calls = events.filter((event) => event.event === '$mcp_tool_call');
     assert.equal(calls.length, 2);
@@ -152,7 +180,7 @@ test('real SDK wrapper captures success/errors without changing handler argument
     assert.equal(calls[0].properties.$mcp_source, 'posthog_mcp_analytics');
     assert.doesNotMatch(
       JSON.stringify(events),
-      /private customer|vlk_private|https:\/\/example.com\/private|token=secret/
+      /private customer|vlk_private|https:\/\/example.com\/private|token=secret|Synthetic workspace|202-555-0100|125000/
     );
   } finally {
     await client.close();

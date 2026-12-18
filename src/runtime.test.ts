@@ -31,9 +31,10 @@ function json(body: unknown): Response {
   return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
 }
 
-async function connect(): Promise<Client> {
+async function connect(insightsApiKey?: string): Promise<Client> {
   const server = createMcpServer({
     apiKey: 'vlk_test_dummy',
+    insightsApiKey,
     baseUrl: 'https://api.voicelab.uz',
     apps: loadAppsConfig({}),
     verifiedUser: 'legacy',
@@ -60,6 +61,105 @@ describe('unknown tool', () => {
       return true;
     });
     assert.strictEqual(calls.length, 0);
+  });
+});
+
+describe('Insights workspace credentials', () => {
+  const keyA = `vlk_${'A'.repeat(43)}`;
+  const keyB = `vlk_${'B'.repeat(43)}`;
+  const callId = 'ins_call_test_fixture_12345678';
+
+  it('uses the credential-bound workspace and separate REST client for all Insights reads', async () => {
+    const calls = mockFetch(async (_url, init) => {
+      const authorization = new Headers(init.headers).get('authorization');
+      return json({ workspace: authorization === `Bearer ${keyA}` ? 'a' : 'b' });
+    });
+    const [clientA, clientB] = await Promise.all([connect(keyA), connect(keyB)]);
+    try {
+      const read = (client: Client, name: string, args: Record<string, unknown> = {}) =>
+        client.callTool({ name, arguments: args });
+      const first = await Promise.all([
+        read(clientA, 'insights_list_calls', { query: 'Qo‘ng‘iroq', limit: 10, needs_review: false }),
+        read(clientB, 'insights_get_call', { call_id: callId }),
+      ]);
+      assert.match(JSON.stringify(first[0]), /workspace.*a/);
+      assert.match(JSON.stringify(first[1]), /workspace.*b/);
+      const routes = [
+        ['insights_list_agents', '/agents', { limit: 10, search: 'Test' }],
+        ['insights_get_agent_stats', '/agents/agent_demo/detail', { agent_id: 'agent_demo', include_overview: false }],
+        ['insights_get_statistics', '/overview', { granularity: 'week', time_zone: 'Asia/Tashkent' }],
+        ['insights_list_checklists', '/checklists', {}],
+        ['insights_list_restricted_word_detections', `/calls/${callId}/restricted-words`, { call_id: callId }],
+      ] as const;
+      for (const [name, path, args] of routes) {
+        const response = await read(clientA, name, args);
+        assert.equal(response.isError, undefined, JSON.stringify(response));
+        const request = calls.at(-1)!;
+        assert.equal(new URL(request.url).pathname, `/api/v1/insights${path}`);
+        assert.equal(new Headers(request.init.headers).get('authorization'), `Bearer ${keyA}`);
+      }
+      const list = calls.find(request => new URL(request.url).pathname === '/api/v1/insights/calls')!;
+      assert.equal(new URL(list.url).searchParams.get('query'), 'Qo‘ng‘iroq');
+      assert.equal(new URL(list.url).searchParams.get('needs_review'), 'false');
+      const detail = calls.find(request => new URL(request.url).pathname === `/api/v1/insights/calls/${callId}`)!;
+      assert.equal(new Headers(detail.init.headers).get('authorization'), `Bearer ${keyB}`);
+      for (const { init } of calls) {
+        assert.equal(init.method, 'GET');
+        assert.equal(init.redirect, 'error');
+        assert.equal(new Headers(init.headers).has('x-workspace-id'), false);
+      }
+
+      await read(clientA, 'list_voices');
+      assert.equal(new Headers(calls.at(-1)!.init.headers).get('authorization'), 'Bearer vlk_test_dummy');
+    } finally {
+      await Promise.all([clientA.close(), clientB.close()]);
+    }
+  });
+
+  it('blocks workspace overrides and unsafe IDs before any upstream request', async () => {
+    const calls = mockFetch(async () => json({}));
+    const client = await connect(keyA);
+    try {
+      for (const [name, args] of [
+        ['insights_list_calls', { workspace_id: 'other' }],
+        ['insights_get_call', { call_id: '../api-keys' }],
+        ['insights_get_agent_stats', { agent_id: '..' }],
+      ] as const) {
+        const response = await client.callTool({ name, arguments: args });
+        assert.equal(response.isError, true);
+        assert.match(JSON.stringify(response.content), /validation_error/);
+      }
+      assert.equal(calls.length, 0);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('reports scope and workspace denials without relinking OAuth or substituting another key', async () => {
+    const errors = [
+      [401, 'invalid_api_key', 'invalid_insights_api_key'],
+      [403, 'insights_scope_forbidden', 'insights_scope_forbidden'],
+      [403, 'workspace_forbidden', 'workspace_forbidden'],
+      [404, 'call_not_found', 'call_not_found'],
+    ] as const;
+    let index = 0;
+    const calls = mockFetch(async () => {
+      const [status, code] = errors[index++];
+      return new Response(JSON.stringify({ error: { code, message: code }, request_id: 'test' }), { status });
+    });
+    const client = await connect(keyB);
+    try {
+      for (const [status, _upstreamCode, code] of errors) {
+        const response = await client.callTool({ name: 'insights_get_call', arguments: { call_id: callId } });
+        assert.equal(response.isError, true);
+        assert.match(JSON.stringify(response.content), new RegExp(`${code}.*${status}`));
+        assert.equal(response._meta?.['mcp/www_authenticate'], undefined);
+      }
+      assert.equal(calls.length, errors.length);
+      assert.ok(calls.every(({ init }) => new Headers(init.headers).get('authorization') === `Bearer ${keyB}`));
+    } finally {
+      await client.close();
+    }
   });
 });
 

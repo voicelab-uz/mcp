@@ -23,8 +23,9 @@ console.log(`✓ Version matches package.json: ${VERSION}`);
 // Test 2: Verify no hard-coded version strings in src files
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const srcDir = new URL('.', import.meta.url).pathname;
+const srcDir = fileURLToPath(new URL('.', import.meta.url));
 const srcFiles = readdirSync(srcDir).filter(f => f.endsWith('.ts') && f !== 'smoke-test.ts');
 
 for (const file of srcFiles) {
