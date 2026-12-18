@@ -7,6 +7,7 @@ import { VoicesModule } from './voices.js';
 import { VoiceIsolatorModule } from './isolator.js';
 import { RealtimeModule } from './realtime.js';
 import { MeetingsModule } from './meetings.js';
+import { InsightsModule } from './insights.js';
 import { UploadsModule } from './uploads.js';
 import { registerTools, listTools } from './tools.js';
 import type { McpAnalyticsRuntime } from './analytics.js';
@@ -23,6 +24,7 @@ export const SERVER_CAPABILITIES = {
 
 export interface CreateServerOptions {
   apiKey: string;
+  insightsApiKey?: string;
   baseUrl: string;
   apps: AppsConfig;
   verifiedUser?: VerifiedOAuthUser | 'legacy';
@@ -35,6 +37,9 @@ export interface CreateServerOptions {
  */
 export function createMcpServer(options: CreateServerOptions): Server {
   const client = new VoiceLabClient({ apiKey: options.apiKey, baseUrl: options.baseUrl });
+  const insights = options.insightsApiKey
+    ? new InsightsModule(new VoiceLabClient({ apiKey: options.insightsApiKey, baseUrl: options.baseUrl }))
+    : undefined;
   const modules = {
     llm: new LLMModule(client),
     tts: new TTSModule(client),
@@ -43,6 +48,7 @@ export function createMcpServer(options: CreateServerOptions): Server {
     isolator: new VoiceIsolatorModule(client),
     realtime: new RealtimeModule(client),
     meetings: new MeetingsModule(client),
+    insights,
     uploads: new UploadsModule(client),
   };
 
@@ -55,8 +61,9 @@ export function createMcpServer(options: CreateServerOptions): Server {
       capabilities: { ...SERVER_CAPABILITIES },
     }
   );
-  registerTools(server, modules, options.verifiedUser, { apps: options.apps });
+  const toolOptions = { apps: options.apps, insights: Boolean(insights) };
+  registerTools(server, modules, options.verifiedUser, toolOptions);
   registerResources(server, options.apps);
-  options.analytics?.attach(server, listTools({ apps: options.apps }), options.verifiedUser);
+  options.analytics?.attach(server, listTools(toolOptions), options.verifiedUser);
   return server;
 }

@@ -19,6 +19,7 @@ import {
 } from './oauth.js';
 import { VERSION } from './version.js';
 import { createMcpAnalytics } from './analytics.js';
+import { INSIGHTS_KEY_HEADER, isInsightsApiKey } from './insights.js';
 
 const MCP_ANALYTICS = createMcpAnalytics(process.env);
 let shuttingDown = false;
@@ -81,9 +82,10 @@ if (!FALLBACK_API_KEY && !OAUTH_ISSUER) {
  * 
  * @param apiKey - VoiceLab API key (from OAuth JWT or fallback)
  * @param verifiedUser - OAuth user info (for profile tool)
+ * @param insightsApiKey - separate workspace-bound key for read-only Insights tools
  */
-function createMcpServer(apiKey: string, verifiedUser?: VerifiedOAuthUser | 'legacy'): Server {
-  return buildMcpServer({ apiKey, baseUrl: BASE_URL, apps: APPS_CONFIG, verifiedUser, analytics: MCP_ANALYTICS });
+function createMcpServer(apiKey: string, verifiedUser?: VerifiedOAuthUser | 'legacy', insightsApiKey?: string): Server {
+  return buildMcpServer({ apiKey, insightsApiKey, baseUrl: BASE_URL, apps: APPS_CONFIG, verifiedUser, analytics: MCP_ANALYTICS });
 }
 
 function getOAuthConfig(): OAuthConfig {
@@ -118,7 +120,7 @@ function applyCors(req: IncomingMessage, res: ServerResponse, path: string): boo
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, mcp-session-id, Accept, Last-Event-ID'
+      `Content-Type, Authorization, mcp-session-id, Accept, Last-Event-ID, ${INSIGHTS_KEY_HEADER}`
     );
     res.setHeader('Access-Control-Expose-Headers', 'mcp-session-id');
     res.setHeader('Access-Control-Max-Age', '86400');
@@ -332,10 +334,11 @@ async function handleMcpRequest(
   req: IncomingMessage,
   res: ServerResponse,
   apiKey: string,
-  verifiedUser?: VerifiedOAuthUser | 'legacy'
+  verifiedUser: VerifiedOAuthUser | 'legacy',
+  insightsApiKey?: string
 ): Promise<void> {
   applySecurityHeaders(res);
-  const server = createMcpServer(apiKey, verifiedUser);
+  const server = createMcpServer(apiKey, verifiedUser, insightsApiKey);
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     // SDK DNS-rebinding protection: Host must be ours; Origin (when sent) allowlisted.
@@ -498,6 +501,13 @@ async function startHttp(): Promise<void> {
           return;
         }
 
+        // The Insights key delegates access to its workspace. Never read a shared HTTP fallback.
+        const insightsApiKey = req.headers[INSIGHTS_KEY_HEADER];
+        if (insightsApiKey !== undefined && !isInsightsApiKey(insightsApiKey)) {
+          sendApiError(res, 400, 'invalid_insights_api_key', 'Provide one valid Insights API key header');
+          return;
+        }
+
         // Extract API key: per-user from OAuth JWT, or fallback for legacy
         let apiKey: string;
         if (verified !== 'legacy' && verified.voicelab_api_key) {
@@ -525,7 +535,7 @@ async function startHttp(): Promise<void> {
         }
 
         try {
-          await handleMcpRequest(req, res, apiKey, verified);
+          await handleMcpRequest(req, res, apiKey, verified, insightsApiKey);
         } catch (error) {
           const err = error as Error;
           console.error('MCP error:', err?.name || 'Error', err?.message || 'unknown');
@@ -572,7 +582,12 @@ async function startStdio(): Promise<void> {
     console.error('Error: VOICELAB_API_KEY required for stdio mode');
     process.exit(1);
   }
-  const server = createMcpServer(FALLBACK_API_KEY, 'legacy');
+  const insightsApiKey = process.env.VOICELAB_INSIGHTS_API_KEY?.trim() || undefined;
+  if (insightsApiKey !== undefined && !isInsightsApiKey(insightsApiKey)) {
+    console.error('Error: VOICELAB_INSIGHTS_API_KEY must be a valid Insights API key');
+    process.exit(1);
+  }
+  const server = createMcpServer(FALLBACK_API_KEY, 'legacy', insightsApiKey);
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error('VoiceLab MCP server running on stdio (using fallback API key)');

@@ -173,6 +173,9 @@ const safeMetadata = new Set([
 
 export const sanitizeMcpEvent: BeforeSendFn = (event) => {
   if (!event.event.startsWith('$mcp_')) return null;
+  const toolName = event.properties?.$mcp_tool_name;
+  // Insights arguments and results contain private workspace and call data.
+  if (typeof toolName === 'string' && toolName.startsWith('insights_')) return null;
   const properties: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(event.properties ?? {})) {
     if (key === '$mcp_parameters' || key === '$mcp_response') {
